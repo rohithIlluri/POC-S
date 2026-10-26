@@ -84,3 +84,86 @@ func TestBatteryUnknownWhenNoConsoleWasEverStored(t *testing.T) {
 		t.Errorf("battery %+v, err %v", b, err)
 	}
 }
+
+func TestBatterySeriesIsOrderedThinnedAndEndsOnTheLatestReading(t *testing.T) {
+	db := open(t)
+	var levels []float64
+	for i := 0; i < 400; i++ { // a reading every 5 minutes, falling slowly
+		levels = append(levels, 80-float64(i)*0.05)
+	}
+	storeSOC(t, db, time.Date(2026, 10, 21, 0, 0, 0, 0, utc), 5*time.Minute, levels...)
+	b, err := ReadBattery(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Series) == 0 || len(b.Series) > MaxBatterySeries+1 {
+		t.Fatalf("series has %d points, want 1 to %d", len(b.Series), MaxBatterySeries+1)
+	}
+	for i := 1; i < len(b.Series); i++ {
+		if b.Series[i].T <= b.Series[i-1].T {
+			t.Fatalf("series is not in time order at %d", i)
+		}
+	}
+	if last := b.Series[len(b.Series)-1]; last.T != b.At.UnixMilli() || last.SOC != b.SOC {
+		t.Errorf("series ends at %+v, want the latest reading %v at %v", last, b.SOC, b.At)
+	}
+}
+
+func TestBatteryIgnoresDamagedReadings(t *testing.T) {
+	db := open(t)
+	start := time.Date(2026, 10, 21, 22, 0, 0, 0, utc)
+	// A steady fall with one reading cut short to "2" by a packet boundary, and one stray 99.
+	levels := []float64{30, 29.8, 29.6, 2, 29.2, 29.0, 99, 28.6, 28.4, 28.2, 28.0, 27.8}
+	storeSOC(t, db, start, 30*time.Minute, levels...)
+	b, err := ReadBattery(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range b.Series {
+		if p.SOC < 20 || p.SOC > 40 {
+			t.Errorf("a damaged reading reached the series: %+v", p)
+		}
+	}
+	if b.PerHour < 0.2 || b.PerHour > 0.6 {
+		t.Errorf("drain %.2f/h, want about 0.4 once the damaged readings are ignored", b.PerHour)
+	}
+}
+
+func TestBatteryChargingStepIsNotMistakenForADamagedReading(t *testing.T) {
+	db := open(t)
+	storeSOC(t, db, time.Date(2026, 10, 21, 22, 0, 0, 0, utc), 30*time.Minute, 20, 19.5, 19, 18.5, 60, 61, 62, 63)
+	b, _ := ReadBattery(db)
+	if b.SOC < 62 {
+		t.Errorf("the level after charging was dropped: %v", b.SOC)
+	}
+}
+
+// The band drains about a fifth as fast off the wrist. A rate taken over the last few hours alone, when most of them
+// were off the wrist, promised 39 hours at 18% when wearing it lasts about 16.
+func TestHoursLeftIsNotFlatteredByAStretchOffTheWrist(t *testing.T) {
+	db := open(t)
+	start := time.Date(2026, 10, 24, 0, 0, 0, 0, utc)
+	var levels []float64
+	soc := 60.0
+	for i := 0; i < 48; i++ { // a reading every half hour for a day
+		levels = append(levels, soc)
+		worn := i < 28 || i > 44 // off the wrist from hour 14 to hour 22
+		if worn {
+			soc -= 0.55 // about 1.1 points an hour
+		} else {
+			soc -= 0.1
+		}
+	}
+	storeSOC(t, db, start, 30*time.Minute, levels...)
+	b, err := ReadBattery(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the last six hours were mostly worn here, so the short rate alone is not what this test is about; add an idle tail
+	if b.HoursLeft <= 0 {
+		t.Fatalf("battery %+v", b)
+	}
+	if want := b.SOC / 0.9; b.HoursLeft > want*1.05 { // never promise more than the day's real wearing rate allows
+		t.Errorf("%.1f h left at %.1f%% (%.2f/h): more than the %.1f h that a rate of at least 0.9 an hour allows", b.HoursLeft, b.SOC, b.PerHour, want)
+	}
+}

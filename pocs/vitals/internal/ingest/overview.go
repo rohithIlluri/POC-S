@@ -28,7 +28,7 @@ func profileCaps(p strapdb.Profile) science.Capabilities {
 // the cached days they change, so a cached day is always current.
 func Day(db *strapdb.DB, day string, p strapdb.Profile, now time.Time) (DaySummary, error) {
 	var cached DaySummary
-	if ok, err := db.GetDay(day, &cached); err == nil && ok {
+	if ok, err := db.GetDay(day, &cached); err == nil && ok && cached.Algo == SummaryVersion {
 		return cached, nil
 	}
 	s, err := Summarize(db, day, p, now)

@@ -300,6 +300,11 @@ func analyseRuns(runs [][]float64) hrvReading {
 // before to 08:00. It is a stand-in until sleep detection exists, so it
 // includes time awake in bed. Off-wrist time is left out.
 type Night struct {
+	// Window says where the readings came from: "detected sleep" (resting HR over the sleep
+	// period, HRV and breathing over the 4 h after sleep onset + 30 min) or the old fixed
+	// "fixed 22:00-08:00" when no sleep could be detected, or NoNightLabel when under three hours of sleep were found
+	// (no night readings then).
+	Window        string  `json:"window"`
 	Samples       int     `json:"samples"`
 	Hours         float64 `json:"hours"`
 	RRPairs       int     `json:"rr_pairs"`
@@ -331,23 +336,53 @@ type Live struct {
 
 // DaySummary is everything derived from one local calendar day of samples.
 type DaySummary struct {
-	Day             string     `json:"day"`
-	Samples         int        `json:"samples"`
-	FirstSampleMs   int64      `json:"first_sample_ms"`   // unix ms of the day's first sample; 0 when none
-	Minutes         float64    `json:"minutes"`           // time worn with heart data
-	OffWristMinutes float64    `json:"off_wrist_minutes"` // time the strap said it was off the body
-	AvgHR           float64    `json:"avg_hr"`
-	MinHR           float64    `json:"min_hr"`
-	MaxHR           float64    `json:"max_hr"`
-	HRMaxUsed       float64    `json:"hr_max_used"`
-	Zones           [6]float64 `json:"zones_minutes"` // minutes below 50%, then 50-60 ... 90+ of max HR
-	Edwards         float64    `json:"edwards"`
-	Banister        float64    `json:"banister"`
-	Strain          float64    `json:"strain"`
-	HaveStrain      bool       `json:"have_strain"`
-	Live            Live       `json:"live"`
-	Night           Night      `json:"night"`
+	// Algo is SummaryVersion when this was computed. A cached summary from another
+	// version is recomputed, so changing a method never leaves old numbers on screen.
+	Algo            int     `json:"algo"`
+	Day             string  `json:"day"`
+	Samples         int     `json:"samples"`
+	FirstSampleMs   int64   `json:"first_sample_ms"`   // unix ms of the day's first sample; 0 when none
+	Minutes         float64 `json:"minutes"`           // time worn with heart data
+	OffWristMinutes float64 `json:"off_wrist_minutes"` // time the strap said it was off the body
+	// NotRecordedMinutes is time inside the day with no samples, in gaps longer than NotRecordedAfter. The strap
+	// stops recording when it is taken off the wrist (confirmed 2026-10-22: no records for 15 minutes off the
+	// wrist, record numbers continuous), so this is mostly time off the wrist; it also covers a flat battery or
+	// history not yet synced. It is the honest measure of time not worn, because OffWristMinutes stays 0.
+	NotRecordedMinutes float64    `json:"not_recorded_minutes"`
+	AvgHR              float64    `json:"avg_hr"`
+	MinHR              float64    `json:"min_hr"`
+	MaxHR              float64    `json:"max_hr"`
+	HRMaxUsed          float64    `json:"hr_max_used"`
+	Zones              [6]float64 `json:"zones_minutes"` // minutes below the floor, then five zones; see ZoneBasis
+	ZoneBasis          string     `json:"zone_basis"`    // "reserve": 40-100% of the way from resting to max HR; "max": 50-100% of max HR
+	ZoneRestHR         float64    `json:"zone_rest_hr"`  // the resting heart rate the reserve zones were measured from
+	// Stretches of raised heart rate with little wrist movement (see RaisedStill), what share of strain they carry.
+	RaisedStill        []StillEpisode `json:"raised_still"`
+	RaisedStillMinutes float64        `json:"raised_still_minutes"`
+	RaisedStillStrain  float64        `json:"raised_still_strain"` // strain points that come from those minutes
+	Edwards            float64        `json:"edwards"`
+	Banister           float64        `json:"banister"`
+	Strain             float64        `json:"strain"`
+	HaveStrain         bool           `json:"have_strain"`
+	Live               Live           `json:"live"`
+	Night              Night          `json:"night"`
 }
+
+// SummaryVersion identifies the methods behind a DaySummary. Bump it whenever a
+// metric's method changes. History: 1 = first release; 2 = RMSSD differences
+// adjacent normal beats only (it used to difference across removed artifacts and
+// read about 7% high); 3 = the night is the detected sleep period (HRV and breathing over
+// the 4 h after sleep onset + 30 min) and no longer a fixed 22:00 to 08:00; 4 = adds
+// NotRecordedMinutes; 5 = version-24 kind-7 records (an hour on 22 Oct) are read as heart records; 6 = samples are
+// keyed by exact time (no record lost to a shared second) and a live sample beside a downloaded one is not counted twice;
+// 7 = zones and strain are measured on the heart-rate reserve, not on a share of maximum heart rate, and
+// stretches of raised heart rate with little movement are reported; 8 = a night with under 3 hours of detected sleep
+// has no night readings.
+const SummaryVersion = 8
+
+// NotRecordedAfter is how long a silence in the samples must last to count as not recorded.
+// The strap writes about 1.04 records a second, so anything over 10 s is a real gap.
+const NotRecordedAfter = 10 * time.Second
 
 const (
 	maxGap          = 5 * time.Second // longest a reading is held
@@ -365,11 +400,12 @@ func Summarize(db *strapdb.DB, day string, p strapdb.Profile, now time.Time) (Da
 	if err != nil {
 		return DaySummary{}, err
 	}
-	out := DaySummary{Day: day}
+	out := DaySummary{Day: day, Algo: SummaryVersion}
 
 	var pts []science.HRPoint
 	var sumHR float64
 	var worn, off int
+	var prevT time.Time
 	out.MinHR = 1e9
 	rest := newRestTracker()
 	var runs runBuilder
@@ -377,6 +413,12 @@ func Summarize(db *strapdb.DB, day string, p strapdb.Profile, now time.Time) (Da
 		if out.Samples == 0 {
 			out.FirstSampleMs = s.Time.UnixMilli()
 		}
+		if !prevT.IsZero() {
+			if gap := s.Time.Sub(prevT); gap > NotRecordedAfter {
+				out.NotRecordedMinutes += gap.Minutes()
+			}
+		}
+		prevT = s.Time
 		out.Samples++
 		if s.OffWrist {
 			off++
@@ -426,15 +468,30 @@ func Summarize(db *strapdb.DB, day string, p strapdb.Profile, now time.Time) (Da
 
 	if age, ok := ageOf(p, now); ok && worn > 0 {
 		out.HRMaxUsed = science.MaxHR(age, out.MaxHR)
-		out.Zones = science.ZoneMinutes(iv, out.HRMaxUsed)
-		out.Edwards = science.EdwardsTRIMP(iv, out.HRMaxUsed)
-		out.Strain, out.HaveStrain = science.Strain(out.Edwards), true
 		// Uth VO2max needs a resting heart rate: last night's when there is
 		// one, else the day's lowest 5-minute average.
 		restHR, haveRest := out.Night.RestingHR, out.Night.HaveRestingHR
 		if !haveRest {
 			restHR, haveRest = out.Live.RestingHR, out.Live.HaveRestingHR
 		}
+		// Zones and training load are measured from the resting rate when there is one (see science.ReserveFloor).
+		if haveRest && science.PlausibleRest(restHR, out.HRMaxUsed) {
+			out.ZoneBasis, out.ZoneRestHR = "reserve", restHR
+			out.Zones = science.ZoneMinutesReserve(iv, restHR, out.HRMaxUsed)
+			out.Edwards = science.EdwardsTRIMPReserve(iv, restHR, out.HRMaxUsed)
+			if eps, load, err := RaisedStill(db, from, to, restHR, out.HRMaxUsed); err == nil {
+				out.RaisedStill = eps
+				for _, e := range eps {
+					out.RaisedStillMinutes += e.Minutes
+				}
+				out.RaisedStillStrain = science.Strain(out.Edwards) - science.Strain(math.Max(0, out.Edwards-load))
+			}
+		} else {
+			out.ZoneBasis = "max"
+			out.Zones = science.ZoneMinutes(iv, out.HRMaxUsed)
+			out.Edwards = science.EdwardsTRIMP(iv, out.HRMaxUsed)
+		}
+		out.Strain, out.HaveStrain = science.Strain(out.Edwards), true
 		if haveRest {
 			out.Live.VO2max, out.Live.HaveVO2 = science.VO2maxUth(out.HRMaxUsed, restHR)
 			// Banister measures load against the heart-rate reserve, so it needs the same resting value and a sex.
@@ -446,23 +503,73 @@ func Summarize(db *strapdb.DB, day string, p strapdb.Profile, now time.Time) (Da
 	return out, nil
 }
 
-// night reads the overnight window ending at 08:00 on the day starting at dayStart.
-func night(db *strapdb.DB, dayStart time.Time) (Night, error) {
+// NightWindowHours is how long the HRV and breathing window runs, and NightWindowDelay
+// how long after sleep onset it starts: the 4 hours beginning 30 minutes after falling
+// asleep, which a 2024 study of night-time HRV windows found the most stable choice
+// (Nuuttila et al., see docs/metrics-research.md). Taking the whole night, or a fixed
+// 22:00 to 08:00, mixes in waking and settling-down time and moves the number by about 5%.
+const (
+	// MinNightSleepMinutes is how much detected sleep makes a night: under three hours is not a night's recovery.
+	MinNightSleepMinutes = 180
+	// NoNightLabel is the Night.Window of a day whose sleep was too short to read a night from.
+	NoNightLabel     = "no night: under 3 hours of sleep"
+	NightWindowHours = 4
+	NightWindowDelay = 30 * time.Minute
+)
+
+// nightWindows returns where this night's readings are taken from: resting HR over
+// the detected sleep period, HRV and breathing over the 4 h window after sleep onset.
+// When no sleep was detected it falls back to the old fixed 22:00 to 08:00 for both.
+func nightWindows(db *strapdb.DB, dayStart time.Time) (restFrom, restTo, hrvFrom, hrvTo time.Time, label string) {
 	loc := dayStart.Location()
 	y, m, d := dayStart.Date()
-	from := time.Date(y, m, d-1, 22, 0, 0, 0, loc)
-	to := time.Date(y, m, d, 8, 0, 0, 0, loc)
+	fixedFrom := time.Date(y, m, d-1, 22, 0, 0, 0, loc)
+	fixedTo := time.Date(y, m, d, 8, 0, 0, 0, loc)
+	if sn, err := Sleep(db, dayStart.Format("2006-01-02"), loc); err == nil && sn.Stages != nil {
+		t := sn.Stages.Totals
+		if t.TSTMin < MinNightSleepMinutes {
+			// Sleep was looked for and not found: under three hours. What the heart did over such a night is the
+			// heart awake, and a resting rate and HRV taken from it (74 bpm and 53 ms on a night with 2 hours of
+			// sleep in a window that began at 17:30) are not night readings and must not feed recovery. The fixed
+			// 22:00 to 08:00 window is only a fallback for when sleep detection had nothing to work from.
+			return fixedFrom, fixedTo, fixedFrom, fixedTo, NoNightLabel
+		}
+		hf := t.SleepOnset.Add(NightWindowDelay)
+		ht := hf.Add(NightWindowHours * time.Hour)
+		if ht.After(t.FinalWake) {
+			ht = t.FinalWake
+		}
+		if ht.Sub(hf) >= time.Hour {
+			return t.SleepOnset, t.FinalWake, hf, ht, "detected sleep"
+		}
+	}
+	return fixedFrom, fixedTo, fixedFrom, fixedTo, "fixed 22:00-08:00"
+}
 
-	var n Night
+// night reads the overnight readings for the day starting at dayStart.
+func night(db *strapdb.DB, dayStart time.Time) (Night, error) {
+	restFrom, restTo, hrvFrom, hrvTo, label := nightWindows(db, dayStart)
+	n := Night{Window: label}
+	if label == NoNightLabel {
+		return n, nil
+	}
 	rest := newRestTracker()
-	var runs runBuilder
-	err := db.Samples(from, to, func(s strapdb.Sample) bool {
+	err := db.Samples(restFrom, restTo, func(s strapdb.Sample) bool {
 		if s.OffWrist {
 			return true
 		}
 		n.Samples++
 		rest.add(s.Time, float64(s.HR))
-		runs.add(s)
+		return true
+	})
+	if err != nil {
+		return n, err
+	}
+	var runs runBuilder
+	err = db.Samples(hrvFrom, hrvTo, func(s strapdb.Sample) bool {
+		if !s.OffWrist {
+			runs.add(s)
+		}
 		return true
 	})
 	if err != nil {

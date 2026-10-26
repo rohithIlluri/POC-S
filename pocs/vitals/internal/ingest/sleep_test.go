@@ -118,3 +118,48 @@ func TestSleepIgnoresRecordsThatAreNotTheStrapsHeartLayout(t *testing.T) {
 		t.Errorf("records %d err %v: only version 24 / kind 5 carries these fields", s.Records, err)
 	}
 }
+
+// A night with under three hours of sleep in it is not a night: the heart over it is the heart awake. Its resting
+// rate and HRV must not be reported as night readings, or they would feed recovery as if they were.
+func TestAShortSleepGivesNoNightReadings(t *testing.T) {
+	db := open(t)
+	loc := utc
+	start := time.Date(2026, 11, 8, 18, 0, 0, 0, loc)
+	night0 := time.Date(2026, 11, 9, 3, 0, 0, 0, loc) // two hours of sleep, in the small hours
+	night1 := time.Date(2026, 11, 9, 5, 0, 0, 0, loc)
+	end := time.Date(2026, 11, 9, 9, 0, 0, 0, loc)
+	rng := rand.New(rand.NewSource(11))
+	theta, phi := 20.0, 0.0
+	var recs []strapdb.Record
+	n := uint32(1000)
+	for ts := start; ts.Before(end); ts = ts.Add(time.Second) {
+		asleep := !ts.Before(night0) && ts.Before(night1)
+		hr, state := byte(80), byte(0)
+		if asleep {
+			theta += rng.NormFloat64() * 0.05
+			hr, state = 58+byte(rng.Intn(4)), 2
+		} else if ts.Unix()%5 == 0 {
+			theta = math.Max(-80, math.Min(80, theta+rng.Float64()*40-20))
+			phi += rng.Float64()*60 - 30
+		}
+		recs = append(recs, strapdb.Record{Number: n, Body: motionRecord(n, ts, hr, theta, phi, state)})
+		n++
+	}
+	if err := db.PutRecords(recs); err != nil {
+		t.Fatal(err)
+	}
+	sn, err := Sleep(db, "2026-11-09", loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sn.Stages == nil || sn.Stages.Totals.TSTMin >= MinNightSleepMinutes {
+		t.Skipf("the synthetic night was staged as %+v, so it does not exercise the short-night rule", sn.Stages)
+	}
+	s, err := Summarize(db, "2026-11-09", strapdb.Profile{}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Night.Window != NoNightLabel || s.Night.HaveRestingHR || s.Night.HaveHRV || s.Night.HaveResp {
+		t.Errorf("night %+v: want no night readings for a night with %.0f minutes of sleep", s.Night, sn.Stages.Totals.TSTMin)
+	}
+}

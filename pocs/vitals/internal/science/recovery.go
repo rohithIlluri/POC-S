@@ -18,7 +18,7 @@ const SWCFactor = 0.5
 // LnRMSSD is the natural log of RMSSD of cleaned RR intervals (ms); ok is
 // false when there are too few intervals.
 func LnRMSSD(rr []float64) (float64, bool) {
-	v, ok := hrv.RMSSD(hrv.Clean(rr))
+	v, ok := hrv.RMSSD(rr)
 	if !ok || v <= 0 {
 		return 0, false
 	}
@@ -32,14 +32,14 @@ const MinHRVPairs = 30
 // RMSSDRuns is RMSSD over several separate runs of consecutive beats. The
 // strap's realtime stream delivers RR in bursts with gaps between them, and a
 // difference taken across a gap is not a heartbeat-to-heartbeat difference, so
-// each run is cleaned and differenced on its own and the squared differences
-// are pooled. ok is false with fewer than MinHRVPairs differences.
+// each run is differenced on its own and the squared differences are pooled.
+// Within a run only adjacent normal beats are differenced (see
+// hrv.SuccessiveDiffs): an artifact breaks the chain instead of being skipped
+// over. ok is false with fewer than MinHRVPairs differences.
 func RMSSDRuns(runs [][]float64) (rmssd float64, pairs int, ok bool) {
 	var sum float64
 	for _, run := range runs {
-		c := hrv.Clean(run)
-		for i := 1; i < len(c); i++ {
-			d := c[i] - c[i-1]
+		for _, d := range hrv.SuccessiveDiffs(run) {
 			sum += d * d
 			pairs++
 		}

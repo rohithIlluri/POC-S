@@ -53,7 +53,7 @@ func Sleep(db *strapdb.DB, day string, loc *time.Location) (SleepNight, error) {
 		mv float64
 	}
 	var recs []rec
-	err = db.Records(func(r strapdb.Record) bool {
+	err = db.RecordsInTime(from, to, func(r strapdb.Record) bool { // a bisect, not a scan of every record ever stored
 		h, ok := whoopble.DecodeHistoryFull(r.Body)
 		if !ok || h.Time.Before(from) || !h.Time.Before(to) || h.Time.Unix() < minValidUnix {
 			return true

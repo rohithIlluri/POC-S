@@ -130,6 +130,71 @@ func BanisterTRIMP(iv []Interval, hrRest, hrMax float64, sex Sex) float64 {
 	return total
 }
 
+// ReserveFloor is where counting starts on the heart-rate-reserve scale: 40% of the way from resting to maximum heart
+// rate, the lower edge of "moderate" intensity in the ACSM classification (Garber et al. 2011). Below it, a heart rate
+// is the body going about an ordinary day, not training load.
+//
+// Why reserve and not a share of maximum heart rate. A share of maximum starts counting at 50% of it (94 bpm for a
+// maximum of 188), a rate an ordinary seated, awake person often sits at for hours, so a day of desk work scored as
+// a hard day (strain 18 of 21 with the wearer reporting an easy day). Heart-rate reserve measures from your own
+// resting rate, so the same 94 bpm counts for a resting rate of 80 and not for 55.
+const ReserveFloor = 0.40
+
+// MinReserve is the smallest gap between resting and maximum heart rate that the reserve scale is used for; below it
+// the scale is too coarse to mean anything, and the older share-of-maximum scale is used instead.
+const MinReserve = 30.0
+
+// PlausibleRest says whether rest can be a resting heart rate for this maximum: at most 60% of it (113 bpm for a maximum
+// of 188). A day with only hard exercise recorded has a "lowest 5-minute average" that is not a resting rate, and
+// measuring from it would erase the whole day.
+func PlausibleRest(rest, hrMax float64) bool {
+	return rest > 0 && rest <= 0.6*hrMax && hrMax-rest >= MinReserve
+}
+
+// ReserveShare is hr as a share of the heart-rate reserve: 0 at rest, 1 at maximum.
+func ReserveShare(hr, rest, hrMax float64) float64 {
+	if hrMax-rest < MinReserve {
+		return 0
+	}
+	return (hr - rest) / (hrMax - rest)
+}
+
+// ZoneOfReserve is ZoneOf on the reserve scale: 0 below 40% of reserve, then 1 (40-50%), 2 (50-60%), 3 (60-70%),
+// 4 (70-80%), 5 (80%+).
+func ZoneOfReserve(hr, rest, hrMax float64) int {
+	switch x := ReserveShare(hr, rest, hrMax); {
+	case x >= ReserveFloor+0.4:
+		return 5
+	case x >= ReserveFloor+0.3:
+		return 4
+	case x >= ReserveFloor+0.2:
+		return 3
+	case x >= ReserveFloor+0.1:
+		return 2
+	case x >= ReserveFloor:
+		return 1
+	}
+	return 0
+}
+
+// ZoneMinutesReserve is the time in each reserve zone (index as ZoneOfReserve), in minutes.
+func ZoneMinutesReserve(iv []Interval, rest, hrMax float64) [6]float64 {
+	var z [6]float64
+	for _, i := range iv {
+		z[ZoneOfReserve(i.HR, rest, hrMax)] += i.Seconds / 60
+	}
+	return z
+}
+
+// EdwardsTRIMPReserve is Edwards' zone-weighted impulse (weights 1 to 5) on the reserve zones.
+func EdwardsTRIMPReserve(iv []Interval, rest, hrMax float64) float64 {
+	var total float64
+	for _, i := range iv {
+		total += i.Seconds / 60 * float64(ZoneOfReserve(i.HR, rest, hrMax))
+	}
+	return total
+}
+
 // StrainTau sets the strain scale: strain = 21 × (1 − e^(−TRIMP/StrainTau)).
 // This mapping is vitals' own design: it rises steeply for the first hour of
 // real work, saturates toward 21, and needs no history. 200 puts an hour of
