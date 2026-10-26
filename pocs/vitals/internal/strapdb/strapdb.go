@@ -104,7 +104,7 @@ func Open(dir string, loc *time.Location) (*DB, error) {
 	}
 	db := &DB{b: b, loc: loc}
 	err = b.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{bHR, bEvents, bRecords, bRaw, bDays, bSync, bMeta} {
+		for _, name := range [][]byte{bHR, bEvents, bRecords, bRaw, bDays, bSync, bMeta, bTimeIdx, bTags} {
 			bk, err := tx.CreateBucketIfNotExists(name)
 			if err != nil {
 				return err
@@ -120,6 +120,10 @@ func Open(dir string, loc *time.Location) (*DB, error) {
 	if err != nil {
 		b.Close()
 		return nil, err
+	}
+	if err := backfillTimeIndex(b); err != nil {
+		b.Close()
+		return nil, fmt.Errorf("build time index: %w", err)
 	}
 	db.restoreProfile(dir)
 	return db, nil
@@ -227,6 +231,16 @@ type Sample struct {
 
 const offWristBit = 0x80 // kept in the high bit of the source byte
 
+// packed lets a bucket that is written in key order fill its pages almost
+// completely. bbolt's default leaves them half empty, because it expects random
+// inserts; samples, events, records and raw packets are all appended in time or
+// sequence order, so the default doubled the file for nothing. Out-of-order
+// writes (a backfill) still work, they just split pages as before.
+func packed(b *bolt.Bucket) *bolt.Bucket {
+	b.FillPercent = 0.95
+	return b
+}
+
 func tsKey(t time.Time) []byte {
 	var k [8]byte
 	binary.BigEndian.PutUint64(k[:], uint64(t.UnixMilli()))
@@ -277,7 +291,7 @@ func (d *DB) PutSamples(samples []Sample) error {
 		}
 	}
 	return d.update(func(tx *bolt.Tx) error {
-		bk := tx.Bucket(bHR)
+		bk := packed(tx.Bucket(bHR))
 		for _, s := range samples {
 			if err := bk.Put(tsKey(s.Time), encodeSample(s)); err != nil {
 				return err
@@ -311,14 +325,50 @@ func (d *DB) invalidate(tx *bolt.Tx, samples []Sample) error {
 	return nil
 }
 
-// Samples calls fn for each sample in [from, to) in time order until fn
-// returns false.
+// DuplicateWindow is how close a live (Realtime) sample must sit to a downloaded (History) sample to count as the
+// same heartbeat. History records come about 0.96 s apart, so inside a recording every live sample is within half
+// a second of one.
+const DuplicateWindow = time.Second
+
+// Samples calls fn for each sample in [from, to) in time order until fn returns false.
+//
+// The live stream and the downloaded recording describe the same seconds, and a day the page was connected for
+// holds both: 91% of the live samples on the first days had a History sample within a second, carrying the same
+// beat intervals. Counting both would put every such beat in twice and bias HRV. So a live sample is passed on
+// only when no History sample lies within DuplicateWindow of it; the downloaded one, which is complete and exactly
+// timed, wins. A live sample with no download beside it (the page was connected and nothing was downloaded yet)
+// is kept, so the newest minutes still show.
 func (d *DB) Samples(from, to time.Time, fn func(Sample) bool) error {
 	return d.b.View(func(tx *bolt.Tx) error {
 		c := tx.Bucket(bHR).Cursor()
 		end := tsKey(to)
+		var held []Sample // live samples not yet known to be covered by a later History sample
+		var lastHist time.Time
 		for k, v := c.Seek(tsKey(from)); k != nil && bytes.Compare(k, end) < 0; k, v = c.Next() {
-			if s, ok := decodeSample(k, v); ok && !fn(s) {
+			s, ok := decodeSample(k, v)
+			if !ok {
+				continue
+			}
+			if s.Source != History {
+				if !lastHist.IsZero() && s.Time.Sub(lastHist) < DuplicateWindow {
+					continue // covered by the History sample just before it
+				}
+				held = append(held, s)
+				continue
+			}
+			for _, h := range held {
+				if s.Time.Sub(h.Time) >= DuplicateWindow && !fn(h) {
+					return nil
+				}
+			}
+			held = held[:0]
+			lastHist = s.Time
+			if !fn(s) {
+				return nil
+			}
+		}
+		for _, h := range held {
+			if !fn(h) {
 				return nil
 			}
 		}
@@ -352,7 +402,7 @@ func (d *DB) PutEvent(e Event) error {
 		return ErrClockUnset
 	}
 	return d.update(func(tx *bolt.Tx) error {
-		return tx.Bucket(bEvents).Put(eventKey(e.Time, e.Number), append([]byte(nil), e.Data...))
+		return packed(tx.Bucket(bEvents)).Put(eventKey(e.Time, e.Number), append([]byte(nil), e.Data...))
 	})
 }
 
@@ -393,13 +443,13 @@ func (d *DB) PutRecords(recs []Record) error {
 		return nil
 	}
 	return d.update(func(tx *bolt.Tx) error {
-		bk := tx.Bucket(bRecords)
+		bk := packed(tx.Bucket(bRecords))
 		for _, r := range recs {
 			if err := bk.Put(recordKey(r.Number), r.Body); err != nil {
 				return err
 			}
 		}
-		return nil
+		return indexRecords(tx, recs)
 	})
 }
 
@@ -431,6 +481,196 @@ func (d *DB) Records(fn func(Record) bool) error {
 	})
 }
 
+// recordUnix is the strap timestamp (unix seconds) of a stored history record, 0 when the body is too short.
+func recordUnix(v []byte) int64 {
+	if len(v) < 11 || v[0] != 0x2F {
+		return 0
+	}
+	return int64(binary.LittleEndian.Uint32(v[7:11]))
+}
+
+// The time index answers "which records were stamped in this window" without reading every record.
+// The strap numbers different record kinds with separate counters (heart records run in the millions,
+// the 25 Hz pulse records in the thousands), so record numbers do not rise with time across the bucket
+// and a binary search over them cannot work. Instead, for every minute the index keeps, for each record
+// series (the version byte), the first and last record number stamped in that minute. A window is then a
+// handful of short, contiguous cursor walks. The index is rebuilt from the records when it is empty.
+var bTimeIdx = []byte("timeidx")
+
+type idxSeries struct {
+	ver         byte
+	first, last uint32
+}
+
+func decodeIdx(v []byte) []idxSeries {
+	var out []idxSeries
+	for len(v) >= 9 {
+		out = append(out, idxSeries{v[0], binary.BigEndian.Uint32(v[1:5]), binary.BigEndian.Uint32(v[5:9])})
+		v = v[9:]
+	}
+	return out
+}
+
+func encodeIdx(in []idxSeries) []byte {
+	out := make([]byte, 0, 9*len(in))
+	for _, e := range in {
+		var b [9]byte
+		b[0] = e.ver
+		binary.BigEndian.PutUint32(b[1:5], e.first)
+		binary.BigEndian.PutUint32(b[5:9], e.last)
+		out = append(out, b[:]...)
+	}
+	return out
+}
+
+func minuteKey(unix int64) []byte {
+	var k [4]byte
+	binary.BigEndian.PutUint32(k[:], uint32(unix/60))
+	return k[:]
+}
+
+// idxSlack is how far a record number may sit from a minute's existing range and still join it. A minute of
+// heart records spans about 62 numbers. A record stamped in a minute it does not belong to (the strap's clock
+// was set wrong for a few minutes, so it stamped new records with old times) is far from the real ones; joining
+// its number to the real range would make every read of that minute walk tens of thousands of records and
+// return them again.
+const idxSlack = 600
+
+// timeIdxVersion is bumped when the index layout or its merge rule changes; an older index is rebuilt once.
+const timeIdxVersion = 2
+
+// indexRecords folds records into the time index. A record joins a range of its own series that it touches
+// (within idxSlack), otherwise it starts a new range, so a minute can hold several short ranges of one series.
+// Storing the same record twice, or in any order, leaves the index the same.
+func indexRecords(tx *bolt.Tx, recs []Record) error {
+	bk := tx.Bucket(bTimeIdx)
+	pending := map[string][]idxSeries{}
+	for _, r := range recs {
+		ts := recordUnix(r.Body)
+		if ts == 0 || len(r.Body) < 2 {
+			continue
+		}
+		key := string(minuteKey(ts))
+		cur, ok := pending[key]
+		if !ok {
+			cur = decodeIdx(bk.Get([]byte(key)))
+		}
+		merged := false
+		for i := range cur {
+			e := &cur[i]
+			if e.ver != r.Body[1] || r.Number+idxSlack < e.first || r.Number > e.last+idxSlack {
+				continue
+			}
+			if r.Number < e.first {
+				e.first = r.Number
+			}
+			if r.Number > e.last {
+				e.last = r.Number
+			}
+			merged = true
+			break
+		}
+		if !merged {
+			cur = append(cur, idxSeries{r.Body[1], r.Number, r.Number})
+		}
+		pending[key] = cur
+	}
+	for k, v := range pending {
+		if err := bk.Put([]byte(k), encodeIdx(v)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// backfillTimeIndex builds the index from the stored records when it is empty (a database made before the
+// index existed). One pass over the records; later writes keep it current.
+func backfillTimeIndex(b *bolt.DB) error {
+	return b.Update(func(tx *bolt.Tx) error {
+		m := tx.Bucket(bMeta)
+		if v := m.Get([]byte("timeidx")); len(v) == 1 && v[0] == timeIdxVersion && tx.Bucket(bTimeIdx).Stats().KeyN > 0 {
+			return nil
+		}
+		if tx.Bucket(bRecords).Stats().KeyN == 0 {
+			return m.Put([]byte("timeidx"), []byte{timeIdxVersion})
+		}
+		if err := tx.DeleteBucket(bTimeIdx); err != nil {
+			return err
+		}
+		nb, err := tx.CreateBucket(bTimeIdx)
+		if err != nil {
+			return err
+		}
+		nb.FillPercent = 1.0
+		if err := m.Put([]byte("timeidx"), []byte{timeIdxVersion}); err != nil {
+			return err
+		}
+		var batch []Record
+		c := tx.Bucket(bRecords).Cursor()
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			if len(k) != 4 {
+				continue
+			}
+			batch = append(batch, Record{Number: binary.BigEndian.Uint32(k), Body: append([]byte(nil), v...)})
+			if len(batch) == 20000 {
+				if err := indexRecords(tx, batch); err != nil {
+					return err
+				}
+				batch = batch[:0]
+			}
+		}
+		return indexRecords(tx, batch)
+	})
+}
+
+// RecordsInTime calls fn for every raw history record stamped in [from, to), minute by minute, until fn
+// returns false. Within a record series the records come in number order; callers that need strict time
+// order sort what they collect. It reads only the minutes in the window.
+func (d *DB) RecordsInTime(from, to time.Time, fn func(Record) bool) error {
+	fromU, toU := from.Unix(), to.Unix()
+	if toU <= fromU {
+		return nil
+	}
+	return d.b.View(func(tx *bolt.Tx) error {
+		idx, recs := tx.Bucket(bTimeIdx).Cursor(), tx.Bucket(bRecords).Cursor()
+		endKey := minuteKey(toU - 1)
+		for k, v := idx.Seek(minuteKey(fromU)); k != nil && bytes.Compare(k, endKey) <= 0; k, v = idx.Next() {
+			for _, sr := range decodeIdx(v) {
+				var first [4]byte
+				binary.BigEndian.PutUint32(first[:], sr.first)
+				for rk, rv := recs.Seek(first[:]); rk != nil && len(rk) == 4 && binary.BigEndian.Uint32(rk) <= sr.last; rk, rv = recs.Next() {
+					ts := recordUnix(rv)
+					if ts < fromU || ts >= toU {
+						continue
+					}
+					if !fn(Record{Number: binary.BigEndian.Uint32(rk), Body: rv}) {
+						return nil
+					}
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// RawBodiesTail calls fn with the newest max stored non-record packets, oldest of them first, so
+// console text can be reassembled in the order it was written. It reads only the tail of the bucket.
+func (d *DB) RawBodiesTail(max int, fn func([]byte) bool) error {
+	return d.b.View(func(tx *bolt.Tx) error {
+		c := tx.Bucket(bRaw).Cursor()
+		var bodies [][]byte
+		for k, v := c.Last(); k != nil && len(bodies) < max; k, v = c.Prev() {
+			bodies = append(bodies, v)
+		}
+		for i := len(bodies) - 1; i >= 0; i-- {
+			if !fn(bodies[i]) {
+				return nil
+			}
+		}
+		return nil
+	})
+}
+
 // ReplaceHistorySamples deletes the History-source samples stored at the given
 // times and then writes add, all in one transaction. Realtime samples at the
 // same times are left alone. It exists to repair samples that were decoded from
@@ -442,7 +682,7 @@ func (d *DB) ReplaceHistorySamples(remove []time.Time, add []Sample) (removed in
 		}
 	}
 	err = d.update(func(tx *bolt.Tx) error {
-		hb := tx.Bucket(bHR)
+		hb := packed(tx.Bucket(bHR))
 		touched := make([]Sample, 0, len(remove)+len(add))
 		for _, t := range remove {
 			k := tsKey(t)
@@ -481,11 +721,14 @@ func (d *DB) SaveBurst(recs []Record, samples []Sample, other [][]byte, st SyncS
 		}
 	}
 	return d.update(func(tx *bolt.Tx) error {
-		rb, hb, ob := tx.Bucket(bRecords), tx.Bucket(bHR), tx.Bucket(bRaw)
+		rb, hb, ob := packed(tx.Bucket(bRecords)), packed(tx.Bucket(bHR)), packed(tx.Bucket(bRaw))
 		for _, r := range recs {
 			if err := rb.Put(recordKey(r.Number), r.Body); err != nil {
 				return err
 			}
+		}
+		if err := indexRecords(tx, recs); err != nil {
+			return err
 		}
 		for _, body := range other {
 			n, err := ob.NextSequence()

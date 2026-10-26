@@ -72,3 +72,40 @@ func TestSummarize(t *testing.T) {
 		t.Fatal("short workout accepted")
 	}
 }
+
+// An artifact must break the chain of successive differences. Differencing the
+// beats either side of a removed one measures a two-beat span, not a beat-to-beat
+// difference, and inflates RMSSD.
+func TestRMSSDDoesNotDifferenceAcrossARemovedBeat(t *testing.T) {
+	// Steady 10 ms steps, with an ectopic interval (1400) in the middle and at the end of each block.
+	// Differencing the survivors would pair 810 with 820 (a 2-beat span) and 830 with the next 800.
+	var rr []float64
+	for i := 0; i < 20; i++ {
+		rr = append(rr, 800, 810, 1400, 820, 830, 1400)
+	}
+	d := SuccessiveDiffs(rr)
+	for _, x := range d {
+		if x != 10 {
+			t.Fatalf("a difference of %v was taken across a removed beat; want only the adjacent 10 ms steps: %v", x, d[:8])
+		}
+	}
+	if len(d) != 40 { // 800-810 and 820-830 in each of the 20 blocks
+		t.Errorf("%d differences, want 40", len(d))
+	}
+	got, ok := RMSSD(rr)
+	if !ok || got < 9.99 || got > 10.01 {
+		t.Errorf("RMSSD = %v %v, want 10", got, ok)
+	}
+}
+
+func TestSuccessiveDiffsMatchesTheTextbookOnACleanSeries(t *testing.T) {
+	// 1000, 1040, 1000, 1040 ...: every adjacent difference is 40 ms, so RMSSD is 40.
+	var rr []float64
+	for i := 0; i < 50; i++ {
+		rr = append(rr, 1000, 1040)
+	}
+	got, ok := RMSSD(rr)
+	if !ok || got < 39.99 || got > 40.01 {
+		t.Errorf("RMSSD = %v %v, want 40", got, ok)
+	}
+}

@@ -56,20 +56,75 @@ func Clean(rr []float64) []float64 {
 	return out
 }
 
-// RMSSD is the root mean square of successive differences of clean RR
-// intervals, in ms — the standard short-term HRV measure (and what WHOOP
-// reports). ok is false with fewer than MinRRForHRV clean intervals.
+// SuccessiveDiffs returns the differences between ADJACENT normal beats of rr,
+// in order. Intervals outside the plausible range, far from the median, or that
+// jump more than maxJump from the beat before them are treated as artifacts and
+// dropped together with the pair on each side of them. This is the standard way
+// to compute short-term HRV (Task Force of the ESC and NASPE, 1996: successive
+// differences are taken between adjacent normal-to-normal intervals). Clean
+// followed by differencing the survivors is NOT the same: once a beat is
+// removed, its two neighbours are no longer adjacent, and their difference spans
+// two beats, which inflates RMSSD.
+func SuccessiveDiffs(rr []float64) []float64 {
+	pairs := AdjacentPairs(rr)
+	if len(pairs) == 0 {
+		return nil
+	}
+	d := make([]float64, len(pairs))
+	for i, p := range pairs {
+		d[i] = p[1] - p[0]
+	}
+	return d
+}
+
+// AdjacentPairs returns every pair (RR[i], RR[i+1]) of directly adjacent normal beats, with the same
+// artifact rules as SuccessiveDiffs. These are the points of a Poincare plot and the source of RMSSD.
+func AdjacentPairs(rr []float64) [][2]float64 {
+	plausible := make([]float64, 0, len(rr))
+	for _, v := range rr {
+		if !math.IsNaN(v) && v >= minRR && v <= maxRR {
+			plausible = append(plausible, v)
+		}
+	}
+	if len(plausible) == 0 {
+		return nil
+	}
+	sorted := append([]float64(nil), plausible...)
+	sort.Float64s(sorted)
+	med := sorted[len(sorted)/2]
+
+	var pairs [][2]float64
+	prev := math.NaN() // the last accepted beat, when it is directly before the next one
+	for _, v := range rr {
+		if math.IsNaN(v) || v < minRR || v > maxRR || math.Abs(v-med)/med > maxFromMedian {
+			prev = math.NaN()
+			continue
+		}
+		if !math.IsNaN(prev) && math.Abs(v-prev)/prev > maxJump {
+			prev = math.NaN() // an ectopic or missed beat: break the chain on both sides
+			continue
+		}
+		if !math.IsNaN(prev) {
+			pairs = append(pairs, [2]float64{prev, v})
+		}
+		prev = v
+	}
+	return pairs
+}
+
+// RMSSD is the root mean square of successive differences between adjacent
+// normal beats, in ms: the standard short-term HRV measure. ok is false with
+// fewer than MinRRForHRV differences.
 func RMSSD(rr []float64) (rmssd float64, ok bool) {
-	c := Clean(rr)
-	if len(c) < MinRRForHRV {
+	d := SuccessiveDiffs(rr)
+	if len(d) < MinRRForHRV {
 		return 0, false
 	}
 	var sum float64
-	for i := 1; i < len(c); i++ {
-		d := c[i] - c[i-1]
-		sum += d * d
+	for _, x := range d {
+		sum += x * x
 	}
-	return math.Sqrt(sum / float64(len(c)-1)), true
+	return math.Sqrt(sum / float64(len(d))), true
 }
 
 // ErrTooShort means the recording doesn't hold enough data to summarise.

@@ -59,7 +59,9 @@ func ConsoleLines(bodies [][]byte) []ConsoleLine {
 }
 
 var (
-	socRE       = regexp.MustCompile(`SUPERVISOR: SOC report: ([0-9.]+)`)
+	// The strap always prints two decimals ("46.21"). A line cut short by the packet boundary ("SOC report: 2") must not
+	// be read as a level of 2%, so the full number is required.
+	socRE       = regexp.MustCompile(`SUPERVISOR: SOC report: ([0-9]{1,3}\.[0-9]{2})(?:[^0-9]|$)`)
 	sleepFlagRE = regexp.MustCompile(`SLEEPFLAG: moving from state '([A-Z]+)' to '([A-Z]+)'`)
 )
 

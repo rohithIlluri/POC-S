@@ -45,9 +45,17 @@ const SubsecondTicks = 32768
 // minFullBody is the shortest body DecodeHistoryFull reads (it needs byte 80).
 const minFullBody = 81
 
-// HistoryRecord is a version-24 / kind-5 heart record, fully read.
+// KindWarm is the version-24 record kind written from event 7 to event 8
+// (19:54:57 to 20:54:52 on 22 Oct, to the second). Those events are charging on
+// and off in WHOOP's event numbering, which is LIKELY but not confirmed here.
+// Heart rate, beat intervals and motion read the same as in kind 5; the
+// temperature field read about 40 C, so it is not skin temperature there.
+const KindWarm = 7
+
+// HistoryRecord is a version-24 / kind-5 (or kind-7) heart record, fully read.
 type HistoryRecord struct {
 	Number uint32
+	Kind   byte // body[2]: 5, or KindWarm
 	// Time is exact: whole seconds plus the sub-second counter. Records are
 	// 0.9614 s apart (about 1.04 per second), so two records can share a whole
 	// second; keying by Time keeps both.
@@ -72,7 +80,7 @@ type HistoryRecord struct {
 // is also the strap's own version 24. Version 12 records, from the public
 // samples, have no verified fields beyond HR and RR, so they decode as not ok.
 func DecodeHistoryFull(body []byte) (HistoryRecord, bool) {
-	if len(body) < minFullBody || body[0] != TypeHistory || body[1] != 24 || body[2] != 5 {
+	if len(body) < minFullBody || body[0] != TypeHistory || body[1] != 24 || (body[2] != 5 && body[2] != KindWarm) {
 		return HistoryRecord{}, false
 	}
 	var g [3]float32
@@ -81,6 +89,7 @@ func DecodeHistoryFull(body []byte) (HistoryRecord, bool) {
 	}
 	return HistoryRecord{
 		Number:   binary.LittleEndian.Uint32(body[3:7]),
+		Kind:     body[2],
 		Time:     exactTime(body[7:11], body[11:13]),
 		HR:       int(body[17]),
 		RR:       rr(body, 18, 19, 4),

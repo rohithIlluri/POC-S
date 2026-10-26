@@ -29,12 +29,26 @@ func (a *app) cmdStrapRepair() error {
 	return nil
 }
 
+// cmdStrapCompact rewrites the database with full pages and keeps the original
+// next to it. Stop `vitals serve` first.
+func (a *app) cmdStrapCompact() error {
+	res, err := strapdb.Compact(a.home)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "compacted %.1f MB -> %.1f MB; the original is kept as %s\n", float64(res.Before)/1e6, float64(res.After)/1e6, res.Backup)
+	return nil
+}
+
 func (a *app) cmdStrap(args []string) error {
 	if len(args) == 1 && args[0] == "repair" {
 		return a.cmdStrapRepair()
 	}
+	if len(args) == 1 && args[0] == "compact" {
+		return a.cmdStrapCompact()
+	}
 	if len(args) != 2 || args[0] != "decode" {
-		return errors.New("usage: vitals strap decode <capture.txt> | vitals strap repair")
+		return errors.New("usage: vitals strap decode <capture.txt> | vitals strap repair | vitals strap compact")
 	}
 	f, err := os.Open(args[1])
 	if err != nil {

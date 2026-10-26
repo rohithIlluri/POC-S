@@ -338,8 +338,10 @@ func DecodeRealtime(body []byte) (Sample, bool) {
 
 // HasHeartLayout reports whether a TypeHistory record is one of the layouts
 // whose HR byte position has been checked against real data: version 12 / kind 7
-// (the public sample records) and version 24 / kind 5 (this strap's own
-// records). The strap also sends other 0x2F records (version 25 / kind 0, an
+// (the public sample records) and version 24 / kinds 5 and 7 (this strap's own
+// records; kind 7 was written between events 7 and 8, an hour that
+// was probably a charge, and has the same fields: gravity length 1.02, RR x HR / 60000 =
+// 0.999). The strap also sends other 0x2F records (version 25 / kind 0, an
 // 84-byte frame of sensor samples every ~20 minutes) whose byte 17 is not a
 // heart rate; reading it as one wrote values like 3 and 255 over real samples.
 // Anything else is kept raw and never decoded as heart rate.
@@ -348,7 +350,7 @@ func HasHeartLayout(body []byte) bool {
 		return false
 	}
 	switch [2]byte{body[1], body[2]} {
-	case [2]byte{12, 7}, [2]byte{24, 5}:
+	case [2]byte{12, 7}, [2]byte{24, 5}, [2]byte{24, 7}:
 		return true
 	}
 	return false
@@ -365,8 +367,15 @@ func DecodeHistory(body []byte) (rec Sample, number uint32, ok bool) {
 	if len(body) < 27 || body[0] != TypeHistory || !HasHeartLayout(body) {
 		return Sample{}, 0, false
 	}
+	// Version-24 records carry a sub-second counter beside the whole seconds, and the strap writes about 1.04
+	// records a second, so some seconds hold two. Keyed by whole seconds the second one overwrote the first
+	// (about 3.9% of records); the exact time keeps both. Other layouts have no such counter.
+	t := time.Unix(int64(binary.LittleEndian.Uint32(body[7:11])), 0)
+	if body[1] == 24 && len(body) >= 13 {
+		t = exactTime(body[7:11], body[11:13])
+	}
 	return Sample{
-		Time: time.Unix(int64(binary.LittleEndian.Uint32(body[7:11])), 0),
+		Time: t,
 		HR:   int(body[17]),
 		RR:   rr(body, 18, 19, 4),
 	}, binary.LittleEndian.Uint32(body[3:7]), true
