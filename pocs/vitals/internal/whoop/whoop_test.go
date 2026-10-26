@@ -45,7 +45,7 @@ func (f *fakeWhoop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == tokenPath {
 		_ = r.ParseForm()
 		if r.Form.Get("client_id") != "cid" || r.Form.Get("client_secret") != "secret" {
-			http.Error(w, `{"error":"invalid_client"}`, 401)
+			http.Error(w, `{"error":"invalid_client"}`, http.StatusUnauthorized)
 			return
 		}
 		switch r.Form.Get("grant_type") {
@@ -70,7 +70,7 @@ func (f *fakeWhoop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Header.Get("Authorization") != "Bearer "+f.access {
-		http.Error(w, `{"message":"unauthorized"}`, 401)
+		http.Error(w, `{"message":"unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
 	if f.rateLimitOne {
