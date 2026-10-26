@@ -5,8 +5,8 @@ database. The strap's recordings are uploaded here by a relay so the data surviv
 the laptop being off. The local app is `../vitals`.
 
 - `app/api/ingest/route.ts`: `POST` stores a batch of samples, events and raw history
-  records (idempotent upserts); `GET ?key=<token>` returns counts and the last sample time.
-  Both need `INGEST_TOKEN`.
+  records (idempotent upserts); `GET` returns counts and the last sample time.
+  Both need `INGEST_TOKEN` in an `Authorization: Bearer` header. Never put the token in a URL.
 - `lib/schema.sql` and `scripts/migrate.mjs`: the four tables (`hr`, `events`, `records`, `device`).
 - `TODO.md`: open items (relay, sync latency, metrics).
 

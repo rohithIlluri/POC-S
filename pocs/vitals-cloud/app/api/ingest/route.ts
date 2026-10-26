@@ -13,12 +13,11 @@ type Payload = {
 
 const MAX_ROWS = 20000;
 
-function authorized(req: Request, query = false) {
+// The token travels only in the Authorization header. It must never go in a URL: URLs end up in
+// server logs, browser history, screenshots and chat, which is how a secret gets compromised.
+function authorized(req: Request) {
   const want = process.env.INGEST_TOKEN;
-  const got =
-    req.headers.get("authorization")?.replace(/^Bearer /, "") ??
-    (query ? new URL(req.url).searchParams.get("key") : null) ??
-    "";
+  const got = req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
   if (!want || got.length !== want.length) return false;
   return timingSafeEqual(Buffer.from(got), Buffer.from(want));
 }
@@ -91,9 +90,9 @@ export async function POST(req: Request) {
   return Response.json({ ok: true, samples: samples.length, events: events.length, records: records.length });
 }
 
-// Browser-friendly status: open /api/ingest?key=<token>. Counts and times only, no health data.
+// Status for scripts: curl -H "Authorization: Bearer $INGEST_TOKEN" .../api/ingest. Counts and times only, no health data.
 export async function GET(req: Request) {
-  if (!authorized(req, true)) return new Response("unauthorized", { status: 401 });
+  if (!authorized(req)) return new Response("unauthorized", { status: 401 });
   const [hr] = await sql()`SELECT count(*)::int AS rows, min(ts_ms) AS first_ms, max(ts_ms) AS last_ms FROM hr`;
   const [ev] = await sql()`SELECT count(*)::int AS rows FROM events`;
   const [rc] = await sql()`SELECT count(*)::int AS rows FROM records`;
