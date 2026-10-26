@@ -261,14 +261,21 @@ func TestCSRFTokenEndpointLetsAPageRecoverAfterARestart(t *testing.T) {
 }
 
 func TestPageScriptRecoversFromAStaleToken(t *testing.T) {
-	js := newClient(t).do("GET", "/static/app.js", nil, nil).Body.String()
-	for _, want := range []string{"/api/csrf", "async function postJSON", "res.status === 403", "?? 0"} {
+	js := newClient(t).do("GET", "/static/strap.js", nil, nil).Body.String()
+	for _, want := range []string{"/api/csrf", "async function postJSON", "res.status === 403"} {
 		if !strings.Contains(js, want) {
-			t.Errorf("app.js lacks %q", want)
+			t.Errorf("strap.js lacks %q", want)
 		}
 	}
-	if strings.Contains(js, "day.strain.toFixed") || strings.Contains(js, "resp_rate.toFixed") {
-		t.Error("app.js still calls .toFixed on a field the server may omit")
+	// The interface modules must never call .toFixed on a number the server may omit: n0() guards every one.
+	c := newClient(t)
+	for _, f := range []string{"views/today.js", "views/sleep.js", "views/heart.js", "views/activity.js", "views/body.js", "views/band.js"} {
+		src := c.do("GET", "/static/ui/"+f, nil, nil).Body.String()
+		for _, bad := range []string{"day.strain.toFixed", "resp_rate.toFixed", "d.strain.toFixed", "night.resp_rate.toFixed", "bat.soc.toFixed"} {
+			if strings.Contains(src, bad) {
+				t.Errorf("%s calls %s on a field the server may omit", f, bad)
+			}
+		}
 	}
 	// Every JSON write goes through the one helper that can recover. The only other
 	// POST is the session save, which sends the form with its own token.
@@ -305,10 +312,10 @@ func TestDaySummaryTellsThePageWhereTheDataStarts(t *testing.T) {
 
 func TestAShortWorkoutMessageIsNotWipedByTheStatusLoop(t *testing.T) {
 	// The once-a-second status text used to overwrite the explanation within a second.
-	js := newClient(t).do("GET", "/static/app.js", nil, nil).Body.String()
+	js := newClient(t).do("GET", "/static/strap.js", nil, nil).Body.String()
 	for _, want := range []string{"holdNoteUntil", "const say =", `say("Workouts under a minute`, "if (Date.now() < holdNoteUntil) return;"} {
 		if !strings.Contains(js, want) {
-			t.Errorf("app.js lacks %q", want)
+			t.Errorf("strap.js lacks %q", want)
 		}
 	}
 	if strings.Contains(js, `note.textContent = "Workouts under a minute`) {
@@ -319,16 +326,16 @@ func TestAShortWorkoutMessageIsNotWipedByTheStatusLoop(t *testing.T) {
 func TestSavingASessionDoesNotReloadThePage(t *testing.T) {
 	// form.submit() reloads the page, and a reload drops the Bluetooth connection:
 	// the live recording used to end every time a resting check finished.
-	js := newClient(t).do("GET", "/static/app.js", nil, nil).Body.String()
+	js := newClient(t).do("GET", "/static/strap.js", nil, nil).Body.String()
 	if strings.Contains(js, "form.submit()") {
-		t.Error("app.js submits the form, which reloads the page and disconnects the strap")
+		t.Error("strap.js submits the form, which reloads the page and disconnects the strap")
 	}
 	for _, want := range []string{"/strap/save", "new URLSearchParams(new FormData(form))", "DOMParser", "flashBanner"} {
 		if want == "/strap/save" {
 			continue // the action comes from the form itself
 		}
 		if !strings.Contains(js, want) {
-			t.Errorf("app.js lacks %q", want)
+			t.Errorf("strap.js lacks %q", want)
 		}
 	}
 }
@@ -337,7 +344,7 @@ func TestFlashBannerOnlyUsesWhatIsInScope(t *testing.T) {
 	// flashBanner sits in the strap section; the el()/sv() helpers belong to the
 	// Today panel's own scope. Calling them from here threw a ReferenceError that
 	// left the status line stuck on "Saving…".
-	js := newClient(t).do("GET", "/static/app.js", nil, nil).Body.String()
+	js := newClient(t).do("GET", "/static/strap.js", nil, nil).Body.String()
 	i := strings.Index(js, "const flashBanner")
 	j := strings.Index(js[i:], "const save = async")
 	if i < 0 || j < 0 {
@@ -464,10 +471,10 @@ func TestThePageCanReportWhatHappenedToTheServerLog(t *testing.T) {
 func TestSetClockIsVerifiedAgainstTheStrapsOwnClock(t *testing.T) {
 	// A strap with an invalid clock saves nothing to flash. The page must say so,
 	// and Set strap clock must prove the strap took the time rather than assume it.
-	js := newClient(t).do("GET", "/static/app.js", nil, nil).Body.String()
+	js := newClient(t).do("GET", "/static/strap.js", nil, nil).Body.String()
 	for _, want := range []string{"STRAP_CLOCK_VALID_FROM", "updateClockHint", "checking that the strap took it", "The strap did not take the clock", "clock_verified", "clock_not_taken", "NOT saving heart-rate history"} {
 		if !strings.Contains(js, want) {
-			t.Errorf("app.js lacks %q", want)
+			t.Errorf("strap.js lacks %q", want)
 		}
 	}
 	page := newClient(t).page()
@@ -484,10 +491,10 @@ func TestAutopilotIsInThePageAndOnlySendsTheClockAndHistoryCommands(t *testing.T
 			t.Errorf("dashboard lacks %s", id)
 		}
 	}
-	js := c.do("GET", "/static/app.js", nil, nil).Body.String()
+	js := c.do("GET", "/static/strap.js", nil, nil).Body.String()
 	for _, want := range []string{"const autopilotTick", "startAutopilot()", "stopAutopilot()", "const setClockNow", "const syncNow", "vitals.autopilot", "clockGood()", "heart-rate record"} {
 		if !strings.Contains(js, want) {
-			t.Errorf("app.js lacks %q", want)
+			t.Errorf("strap.js lacks %q", want)
 		}
 	}
 	// The tick body must only reach the clock and history steps.

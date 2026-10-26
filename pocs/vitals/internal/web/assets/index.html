@@ -3,229 +3,88 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>vitals</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/static/app.css">
-<script src="/static/app.js" defer></script>
+<link rel="stylesheet" href="/static/ui.css">
+<script src="/static/strap.js" defer></script>
+<script type="module" src="/static/ui/main.js"></script>
 </head>
 <body>
-<header class="top">
-  <div>
-    <h1>vitals</h1>
-    <p class="muted">{{.Today}} · private, on this machine</p>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="bar">
+  <div class="wrap bar-in">
+    <a class="brand" href="#today" aria-label="vitals, home">
+      <svg class="mark" viewBox="0 0 32 20" aria-hidden="true"><path d="M1 11h6l3-8 5 15 4-11 2 4h10" /></svg>
+      <span>vitals</span>
+    </a>
+    <div class="sync">
+      <button type="button" id="sync-btn" class="sync-btn" disabled>Sync</button>
+      <span class="sync-note" id="sync-note" aria-live="polite"></span>
+    </div>
+    <a class="live" id="live-chip" href="#band" aria-live="polite" title="Open the band connection">
+      <span class="live-dot" aria-hidden="true"></span>
+      <span class="live-bpm" id="live-bpm"></span>
+      <span class="live-text" id="live-text">Connecting</span>
+    </a>
   </div>
-  <nav class="range" aria-label="Time range">
-    {{range .DayOptions}}<a href="/?days={{.}}"{{if eq . $.Days}} aria-current="page"{{end}}>{{.}}d</a>{{end}}
-  </nav>
 </header>
 
-<main>
-{{range .Flash}}<p class="flash flash-{{.Level}}" role="status">{{.Text}}</p>{{end}}
+<main id="main" class="wrap">
+  {{range .Flash}}<p class="flash flash-{{.Level}}" role="status">{{.Text}}</p>{{end}}
+  <noscript><p class="lede">vitals needs JavaScript to read and draw your band's data.</p></noscript>
 
-<section class="card whoop" aria-labelledby="whoop-h">
-  <div>
-    <h2 id="whoop-h">WHOOP</h2>
-    {{if .Whoop.Connected}}
-      <p>Connected{{if .Whoop.Member}} as <strong>{{.Whoop.Member}}</strong>{{end}}{{if .Whoop.LastSync}} · last synced {{.Whoop.LastSync}}{{else}} · not synced yet{{end}}</p>
-    {{else if .Whoop.Configured}}
-      <p>App credentials saved. Connect your WHOOP account to pull recovery, strain, sleep, HRV and workouts.</p>
-    {{else}}
-      <p>To connect, create an app at <strong>developer.whoop.com</strong> with redirect URL <code>{{.Whoop.Redirect}}</code>, then run<br>
-      <code>vitals whoop setup --client-id &lt;id&gt;</code> (it asks for the secret).</p>
-    {{end}}
-  </div>
-  <div class="actions">
-    {{if .Whoop.Connected}}
-      <form method="post" action="/whoop/sync"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="days" value="{{.Days}}"><button class="primary">Sync now</button></form>
-      <form method="post" action="/whoop/disconnect"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="days" value="{{.Days}}"><button class="quiet">Disconnect</button></form>
-    {{else if .Whoop.Configured}}
-      <a class="button primary" href="/whoop/connect">Connect WHOOP</a>
-    {{end}}
-  </div>
-</section>
+  <section class="view" id="view-today" data-view="today" aria-label="Today" hidden></section>
+  <section class="view" id="view-sleep" data-view="sleep" aria-label="Sleep" hidden></section>
+  <section class="view" id="view-heart" data-view="heart" aria-label="Heart" hidden></section>
+  <section class="view" id="view-activity" data-view="activity" aria-label="Activity" hidden></section>
+  <section class="view" id="view-body" data-view="body" aria-label="Body" hidden></section>
 
-<section class="card strap" id="strap" aria-labelledby="strap-h"
-  data-whoop-service="{{.Strap.Service}}" data-whoop-cmd="{{.Strap.CmdTo}}" data-whoop-data="{{.Strap.DataFrom}}"
-  data-whoop-cmd-from="{{.Strap.CmdFrom}}" data-whoop-events="{{.Strap.Events}}"
-  data-whoop-rt-on="{{.Strap.RealtimeOn}}" data-whoop-rt-off="{{.Strap.RealtimeOff}}">
-  <div class="strap-head">
-    <h2 id="strap-h">Heart rate strap</h2>
-    <span id="strap-status" class="muted" role="status">Needs JavaScript</span>
-  </div>
-  <p class="muted" id="strap-help">Reads live heart rate and beat-to-beat intervals over Bluetooth. A <strong>WHOOP 4.0</strong> connects directly over its own protocol — the WHOOP app and account aren't involved (close the app first so it doesn't hold the connection). Chest straps and watches that broadcast heart rate work too. Needs Chrome or Edge on a computer or Android.</p>
-  <div class="strap-live" id="strap-live" hidden>
-    <div class="bpm"><span id="strap-bpm">--</span> <span class="unit">bpm</span></div>
-    <svg class="trace" viewBox="0 0 300 60" preserveAspectRatio="none" aria-hidden="true"><path id="strap-trace"></path></svg>
-    <div class="auto-row" id="strap-auto-row" hidden>
-    <label><input type="checkbox" id="strap-auto" checked> Autopilot: keep the strap's clock right and download its history every 15 minutes</label>
-    <p class="muted" id="strap-auto-status" role="status"></p>
-  </div>
-  <p class="clock-hint" id="strap-clock-hint" role="status" hidden></p>
-  <p class="muted strap-note" id="strap-note"></p>
-  </div>
-  <div class="actions strap-actions">
-    <button type="button" id="strap-connect" class="primary" hidden>Connect strap</button>
-    <button type="button" id="strap-rest" hidden>Resting check · 2 min</button>
-    <button type="button" id="strap-workout" hidden>Start workout</button>
-    <button type="button" id="strap-sync" class="quiet" hidden title="Downloads what the strap recorded while nothing was connected, stores it here, then lets the strap free that memory. Set the strap clock first so the data is dated correctly.">Sync history</button>
-    <button type="button" id="strap-clock" class="quiet" hidden title="Sets the strap's clock to this computer's time. A strap that lost its clock stamps stored data with 1971.">Set strap clock</button>
-    <button type="button" id="strap-capture" class="quiet" hidden title="Raw packets from the strap, for protocol work — see vitals strap decode">Download capture</button>
-    <button type="button" id="strap-disconnect" class="quiet" hidden>Disconnect</button>
-  </div>
-  <form id="strap-form" method="post" action="/strap/save" hidden>
-    <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <input type="hidden" name="days" value="{{.Days}}">
-    <input type="hidden" name="kind"><input type="hidden" name="hr"><input type="hidden" name="rr"><input type="hidden" name="seconds">
-  </form>
-</section>
+  <section class="view" id="view-band" data-view="band" aria-label="Band" hidden>
+    <div id="band-top"></div>
 
-<section class="card data" id="data" aria-labelledby="data-h" aria-busy="true">
-  <header class="data-head">
-    <div>
-      <h2 id="data-h">Today</h2>
-      <p class="muted" id="data-sub">Loading…</p>
-    </div>
-    <div class="data-status">
-      <span class="pill" id="data-live" role="status"><i class="dot" aria-hidden="true"></i><span>Connecting…</span></span>
-      <span class="pill" id="data-wrist" hidden></span>
-      <span class="muted" id="data-sync"></span>
-    </div>
-  </header>
-
-  <div class="hero" id="data-hero" aria-label="Today at a glance"></div>
-
-  <figure class="data-chart" id="data-chart">
-    <div class="chart-wrap">
-      <svg id="data-svg" viewBox="0 0 600 160" preserveAspectRatio="none" role="img" tabindex="0" aria-label="Heart rate today"></svg>
-      <div class="chart-tip" id="data-tip" hidden></div>
-    </div>
-    <figcaption class="muted" id="data-cap"></figcaption>
-  </figure>
-
-  <div class="zones" id="data-zones" hidden>
-    <div class="zonebar" id="data-zonebar" role="img" aria-label="Time in heart-rate zones today"></div>
-    <ul class="zone-legend" id="data-zone-legend"></ul>
-  </div>
-
-  <figure class="hypno" id="data-hypno" hidden>
-    <figcaption class="hypno-head"><span class="metric-name">Sleep stages · last night</span><span class="chip provisional">Estimate</span></figcaption>
-    <div class="hypno-plot">
-      <ul class="hypno-rows" aria-hidden="true"><li>Wake</li><li>REM</li><li>Light</li><li>Deep</li></ul>
-      <svg id="data-hypno-svg" viewBox="0 0 600 96" preserveAspectRatio="none" role="img" aria-label="Estimated sleep stages through the night"></svg>
-      <div class="hypno-axis muted" id="data-hypno-axis"></div>
-    </div>
-    <ul class="zone-legend" id="data-hypno-legend"></ul>
-    <p class="metric-note" id="data-hypno-note"></p>
-  </figure>
-
-  <div class="metric-grid" id="data-metrics" aria-label="Metrics"></div>
-  <p class="metric-note sleep-note" id="data-sleep-note" hidden></p>
-  <details class="locked" id="data-locked" hidden>
-    <summary id="data-locked-sum"></summary>
-    <ul id="data-locked-list"></ul>
-  </details>
-
-  <p class="profile-line muted" id="data-profile"></p>
-  <p class="muted data-err" id="data-err" hidden></p>
-</section>
-
-{{if .Tiles}}
-<section class="tiles" aria-label="Latest">
-  {{range .Tiles}}
-  <div class="tile">
-    <span class="tile-label">{{.Label}}</span>
-    <span class="tile-value">{{.Value}}</span>
-    <span class="tile-when muted">{{.When}}{{if .Badge}} <span class="badge badge-{{.Status}}"><span class="dot" aria-hidden="true"></span>{{.Badge}}</span>{{end}}</span>
-  </div>
-  {{end}}
-</section>
-{{end}}
-
-<div class="grid">
-  <section class="card" aria-labelledby="ins-h">
-    <h2 id="ins-h">Insights</h2>
-    {{if .Insights}}
-    <ul class="insights">
-      {{range .Insights}}<li class="ins ins-{{.Level}}"><span class="ins-icon" aria-hidden="true">{{.Icon}}</span><span><span class="sr">{{.Label}}: </span>{{.Text}}</span></li>{{end}}
-    </ul>
-    {{else}}
-    <p class="muted">Not enough data yet. Log a few days of sleep and mood, or sync WHOOP, and check back.</p>
-    {{end}}
-    <p class="fine muted">{{.Disclaimer}}</p>
-  </section>
-
-  <section class="card" aria-labelledby="log-h">
-    <h2 id="log-h">Log something</h2>
-    <form method="post" action="/log" class="logform">
-      <input type="hidden" name="csrf" value="{{.CSRF}}">
-      <input type="hidden" name="days" value="{{.Days}}">
-      <label>Metric
-        <select name="metric" id="metric">
-          {{range .Metrics}}<option value="{{.Name}}" data-event="{{.Event}}" title="{{.Desc}}">{{.Name}}</option>{{end}}
-        </select>
-      </label>
-      <label id="label-field" hidden>Name <input name="label" placeholder="headache, ibuprofen…" maxlength="200"></label>
-      <label>Value <input name="value" inputmode="decimal" placeholder="7.5" autocomplete="off"></label>
-      <label class="wide">Note <input name="note" maxlength="200" placeholder="optional"></label>
-      <button class="primary">Log</button>
-    </form>
-  </section>
-</div>
-
-<section aria-labelledby="trend-h">
-  <h2 id="trend-h">Trends · last {{.Days}} days</h2>
-  {{if .Charts}}
-  <div class="charts">
-    {{range .Charts}}
-    <figure class="card chart" data-chart>
-      <figcaption>
-        <span class="chart-title" title="{{.Desc}}">{{.Name}}</span>
-        <span class="chart-avg">{{.Avg}}</span>
-      </figcaption>
-      <div class="plot">
-        <svg viewBox="0 0 {{.W}} {{.H}}" preserveAspectRatio="none" role="img" aria-label="{{.Name}}, {{.Avg}}, range {{.Range}}">
-          <line class="avgline" x1="0" x2="{{.W}}" y1="{{.AvgY}}" y2="{{.AvgY}}"></line>
-          {{if .Single}}{{else}}<path class="line" d="{{.Path}}"></path>{{end}}
-          {{range .Points}}<circle class="pt" cx="{{.X}}" cy="{{.Y}}" r="0" data-tip="{{.Tip}}"></circle>{{end}}
-          <line class="cross" x1="0" x2="0" y1="0" y2="{{.H}}" hidden></line>
-        </svg>
-        <div class="marker" aria-hidden="true" hidden{{if .Single}} data-single{{end}}></div>
-        <div class="tip" role="tooltip" hidden></div>
+    <section class="strap" id="strap" aria-labelledby="strap-h"
+      data-whoop-service="{{.Strap.Service}}" data-whoop-cmd="{{.Strap.CmdTo}}" data-whoop-data="{{.Strap.DataFrom}}"
+      data-whoop-cmd-from="{{.Strap.CmdFrom}}" data-whoop-events="{{.Strap.Events}}"
+      data-whoop-rt-on="{{.Strap.RealtimeOn}}" data-whoop-rt-off="{{.Strap.RealtimeOff}}">
+      <div class="strap-head">
+        <h2 id="strap-h">Connection</h2>
+        <span id="strap-status" class="muted" role="status">Needs JavaScript</span>
       </div>
-      <div class="chart-foot muted"><span>{{.First}}</span><span>{{.Range}}</span><span>{{.Last}}</span></div>
-      {{if .Delta}}<p class="delta delta-{{.DeltaDir}}">{{.Delta}}</p>{{end}}
-    </figure>
-    {{end}}
-  </div>
-  {{else}}
-  <p class="muted">No measurements in this window yet.</p>
-  {{end}}
-  {{range .Events}}<p class="events"><strong>{{.Metric}}</strong> {{range $i, $e := .Items}}{{if $i}}, {{end}}{{$e}}{{end}}</p>{{end}}
-</section>
+      <p class="muted strap-help" id="strap-help">Your band talks to this page over Bluetooth, directly. Nothing goes through an account or the cloud. Close any other app that holds the band first, and use Chrome or Edge.</p>
+      <div class="strap-live" id="strap-live" hidden>
+        <div class="bpm"><span id="strap-bpm">--</span> <span class="unit">bpm</span></div>
+        <svg class="trace" viewBox="0 0 300 60" preserveAspectRatio="none" aria-hidden="true"><path id="strap-trace"></path></svg>
+        <div class="auto-row" id="strap-auto-row" hidden>
+          <label><input type="checkbox" id="strap-auto" checked> Keep the band's clock right and download its recording every 15 minutes</label>
+          <p class="muted" id="strap-auto-status" role="status"></p>
+        </div>
+        <p class="clock-hint" id="strap-clock-hint" role="status" hidden></p>
+        <p class="muted strap-note" id="strap-note"></p>
+      </div>
+      <div class="actions strap-actions">
+        <button type="button" id="strap-connect" class="primary" hidden>Connect band</button>
+        <button type="button" id="strap-rest" hidden>Resting check, 2 min</button>
+        <button type="button" id="strap-workout" hidden>Start workout</button>
+        <button type="button" id="strap-sync" class="quiet" hidden title="Downloads what the band recorded while nothing was connected, stores it here, then lets the band free that memory.">Download recording</button>
+        <button type="button" id="strap-clock" class="quiet" hidden title="Sets the band's clock to this computer's time. A band that lost its clock stamps its recording with 1971 and records nothing usable.">Set clock</button>
+        <button type="button" id="strap-capture" class="quiet" hidden title="Raw packets from the band, for protocol work">Save raw capture</button>
+        <button type="button" id="strap-disconnect" class="quiet" hidden>Disconnect</button>
+      </div>
+      <form id="strap-form" method="post" action="/strap/save" hidden>
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="days" value="{{.Days}}">
+        <input type="hidden" name="kind"><input type="hidden" name="hr"><input type="hidden" name="rr"><input type="hidden" name="seconds">
+      </form>
+    </section>
 
-<section class="card" aria-labelledby="rec-h">
-  <h2 id="rec-h">Last 7 days</h2>
-  {{if .Recent}}
-  <div class="table-wrap">
-  <table>
-    <thead><tr><th>When</th><th>Metric</th><th class="num">Value</th><th>Note</th><th><span class="sr">Remove</span></th></tr></thead>
-    <tbody>
-    {{range .Recent}}
-      <tr>
-        <td class="nowrap">{{.When}}</td>
-        <td>{{.Metric}}{{if .Source}} <span class="src">{{.Source}}</span>{{end}}</td>
-        <td class="num">{{.Value}}</td>
-        <td class="note">{{.Note}}</td>
-        <td><form method="post" action="/delete"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="days" value="{{$.Days}}"><input type="hidden" name="id" value="{{.ID}}"><button class="x" title="Remove this entry" aria-label="Remove {{.Metric}} {{.When}}">×</button></form></td>
-      </tr>
-    {{end}}
-    </tbody>
-  </table>
-  </div>
-  {{else}}
-  <p class="muted">Nothing logged in the last 7 days.</p>
-  {{end}}
-</section>
+    <div id="band-bottom"></div>
+  </section>
 </main>
+
+<footer class="wrap foot">
+  <p>Private. Everything is stored on this computer and nothing leaves it. Numbers marked as estimates are our own calculations, not measurements.</p>
+</footer>
 </body>
 </html>

@@ -51,12 +51,29 @@ func (s *Server) strapSave(w http.ResponseWriter, r *http.Request) {
 	back(w, r)
 }
 
+// ClockTolerance is how far the page's clock may differ from the server's before a SetClock frame is refused.
+const ClockTolerance = 10 * time.Second
+
 // strapClockCommand returns the SetClock frame for this moment, hex encoded.
 // The page writes it to the strap only when its owner clicks "Set strap
 // clock"; the server just builds the bytes and sends nothing itself.
+//
+// The page says what time it is (?t=, unix milliseconds) and the frame is refused when that disagrees with this
+// computer's clock by more than ClockTolerance. A frame carrying the wrong time is the worst thing this page can
+// write: the strap stamps everything it records with its own clock, so a clock set hours into the past gives
+// real records the times of other, earlier ones. The request is cheap to make again, so a refusal costs nothing.
 func (s *Server) strapClockCommand(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	ms, err := strconv.ParseInt(r.URL.Query().Get("t"), 10, 64)
+	if err != nil {
+		http.Error(w, "the page must say what time it is (t=unix milliseconds)", http.StatusBadRequest)
+		return
+	}
+	if d := s.Now().Sub(time.UnixMilli(ms)); d > ClockTolerance || d < -ClockTolerance {
+		http.Error(w, fmt.Sprintf("this computer's clock and the page's differ by %s, so no clock was sent to the strap", d.Round(time.Second)), http.StatusConflict)
+		return
+	}
 	fmt.Fprint(w, hex.EncodeToString(whoopble.SetClock(3, s.Now())))
 }
 

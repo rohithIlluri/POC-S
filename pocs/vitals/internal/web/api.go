@@ -180,6 +180,74 @@ func (s *Server) apiSleep(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, night)
 }
 
+// apiSignals returns the strap's recording for a window, rolled up into steps for drawing: heart rate,
+// movement, skin temperature, the strap's own sleep state, and how much beat-to-beat data arrived.
+// Gaps in t are time nothing was recorded. Read-only.
+//
+//	GET /api/signals?from=<unix ms>&to=<unix ms>&step=<seconds, default 60>
+func (s *Server) apiSignals(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, err1 := strconv.ParseInt(q.Get("from"), 10, 64)
+	to, err2 := strconv.ParseInt(q.Get("to"), 10, 64)
+	if err1 != nil || err2 != nil || to <= from {
+		apiError(w, http.StatusBadRequest, "give from and to as unix milliseconds, from < to")
+		return
+	}
+	step := 60
+	if v := q.Get("step"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 3600 {
+			apiError(w, http.StatusBadRequest, "step must be 1-3600 seconds")
+			return
+		}
+		step = n
+	}
+	db, err := s.database()
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	sig, err := ingest.ReadSignals(db, time.UnixMilli(from), time.UnixMilli(to), time.Duration(step)*time.Second)
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "%v", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sig)
+}
+
+// apiBeats returns adjacent normal beat pairs for a window (a Poincare plot) with RMSSD, SD1 and SD2.
+//
+//	GET /api/beats?from=<unix ms>&to=<unix ms>&max=<points, default 3000>
+func (s *Server) apiBeats(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, err1 := strconv.ParseInt(q.Get("from"), 10, 64)
+	to, err2 := strconv.ParseInt(q.Get("to"), 10, 64)
+	if err1 != nil || err2 != nil || to <= from {
+		apiError(w, http.StatusBadRequest, "give from and to as unix milliseconds, from < to")
+		return
+	}
+	max := 3000
+	if v := q.Get("max"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 50 || n > 10000 {
+			apiError(w, http.StatusBadRequest, "max must be 50-10000")
+			return
+		}
+		max = n
+	}
+	db, err := s.database()
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	b, err := ingest.ReadBeats(db, time.UnixMilli(from), time.UnixMilli(to), max)
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "%v", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, b)
+}
+
 // apiBattery reports the strap's battery from its own console log: the level
 // at the last sync and the recent drain. Read-only.
 //

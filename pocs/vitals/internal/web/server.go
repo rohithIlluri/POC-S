@@ -26,9 +26,11 @@ import (
 	"html/template"
 	"io/fs"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +42,13 @@ import (
 	"github.com/rohithIlluri/POC-S/pocs/vitals/internal/strapdb"
 	"github.com/rohithIlluri/POC-S/pocs/vitals/internal/whoop"
 )
+
+// Fonts and ES modules are served by the file server, which asks the mime package for a type; the
+// browser refuses a module or a font with the wrong one, so name them rather than trust the system table.
+func init() {
+	_ = mime.AddExtensionType(".woff2", "font/woff2")
+	_ = mime.AddExtensionType(".js", "text/javascript; charset=utf-8")
+}
 
 //go:embed assets
 var assets embed.FS
@@ -126,12 +135,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/day", s.apiDay)
 	mux.HandleFunc("GET /api/sleep", s.apiSleep)
 	mux.HandleFunc("GET /api/battery", s.apiBattery)
+	mux.HandleFunc("GET /api/signals", s.apiSignals)
+	mux.HandleFunc("GET /api/beats", s.apiBeats)
 	mux.HandleFunc("GET /api/trend", s.apiTrend)
 	mux.HandleFunc("GET /api/samples", s.apiSeries)
 	mux.HandleFunc("POST /api/history/start", s.apiPost(s.historyStart))
 	mux.HandleFunc("POST /api/history/frames", s.apiPost(s.historyFrames))
 	mux.HandleFunc("POST /api/history/abort", s.apiPost(s.historyAbort))
 	mux.HandleFunc("GET /api/history/status", s.historyStatus)
+	mux.HandleFunc("GET /api/tags", s.apiTags)
+	mux.HandleFunc("POST /api/tags", s.apiPost(s.apiTags))
+	mux.HandleFunc("POST /api/tags/delete", s.apiPost(s.apiTagDelete))
+	mux.HandleFunc("GET /api/tags/effects", s.apiTagEffects)
 	mux.HandleFunc("GET /api/profile", s.apiProfile)
 	mux.HandleFunc("POST /api/profile", s.apiPost(s.apiProfile))
 	mux.HandleFunc("GET /whoop/connect", s.whoopConnect)
@@ -142,12 +157,22 @@ func (s *Server) Handler() http.Handler {
 	return s.accessLog(s.guard(mux))
 }
 
+// staticFiles serves the interface's own files (styles, scripts, fonts, font licences) from the embedded
+// folder. The page template itself is never served raw, and nothing else in the folder is reachable.
 func staticFiles(fsys fs.FS) http.Handler {
 	files := http.FileServer(http.FS(fsys))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "app.css" && r.URL.Path != "app.js" {
+		p := r.URL.Path
+		ext := path.Ext(p)
+		if p == "" || strings.Contains(p, "..") || strings.HasPrefix(p, ".") || strings.Contains(p, "/.") || p == "index.html" ||
+			(ext != ".css" && ext != ".js" && ext != ".woff2" && ext != ".txt") {
 			http.NotFound(w, r)
 			return
+		}
+		if ext == ".woff2" {
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache") // scripts and styles change with every release
 		}
 		files.ServeHTTP(w, r)
 	})
@@ -174,7 +199,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			return
 		}
 		h := w.Header()
-		h.Set("Content-Security-Policy", "default-src 'none'; connect-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'none'; connect-src 'self'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 		h.Set("X-Content-Type-Options", "nosniff")
 		// same-origin, not no-referrer: no-referrer makes browsers send
 		// "Origin: null" on form posts, which the CSRF check must refuse.

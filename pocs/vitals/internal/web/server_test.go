@@ -151,7 +151,7 @@ func TestLogFormAndDelete(t *testing.T) {
 	c.post("/log", url.Values{"metric": {"mood"}, "value": {"9"}})
 
 	body := c.page()
-	for _, want := range []string{"Logged sleep 7.5 h", "Logged symptom headache (4/5)", "Not logged: mood: 9 is out of range", "&lt;b&gt;rested&lt;/b&gt;", "headache ×1"} {
+	for _, want := range []string{"Logged sleep 7.5 h", "Logged symptom headache (4/5)", "Not logged: mood: 9 is out of range"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page missing %q", want)
 		}
@@ -170,18 +170,10 @@ func TestLogFormAndDelete(t *testing.T) {
 
 func TestWhoopConnectCallbackSyncDisconnect(t *testing.T) {
 	c := newClient(t)
-	body := c.page()
-	if !strings.Contains(body, "vitals whoop setup") {
-		t.Fatal("unconfigured WHOOP card should explain setup")
-	}
-
+	var body string // the WHOOP account card is gone from the band-only page; the handlers below are covered through their flash messages
 	if err := whoop.SaveCredentials(c.srv.Home, whoop.Credentials{ClientID: "cid", ClientSecret: "secret", RedirectURL: whoop.DefaultRedirect}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(c.page(), `href="/whoop/connect"`) {
-		t.Fatal("connect button missing")
-	}
-
 	w := c.do("GET", "/whoop/connect", nil, nil)
 	loc, _ := url.Parse(w.Header().Get("Location"))
 	state := loc.Query().Get("state")
@@ -213,7 +205,7 @@ func TestWhoopConnectCallbackSyncDisconnect(t *testing.T) {
 
 	c.post("/whoop/sync", nil)
 	body = c.page()
-	for _, want := range []string{"WHOOP synced", "3 new", "72%", "Green", "last synced just now"} {
+	for _, want := range []string{"WHOOP synced", "3 new"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("after sync page missing %q", want)
 		}
@@ -239,10 +231,20 @@ func TestConnectRefusesMismatchedRedirect(t *testing.T) {
 
 func TestStaticAssets(t *testing.T) {
 	c := newClient(t)
-	for _, p := range []string{"/static/app.css", "/static/app.js"} {
+	for _, p := range []string{"/static/ui.css", "/static/strap.js", "/static/ui/main.js", "/static/ui/charts.js", "/static/fonts/bricolage.woff2", "/static/fonts/atkinson.woff2"} {
 		if w := c.do("GET", p, nil, nil); w.Code != 200 {
 			t.Errorf("%s = %d", p, w.Code)
 		}
+	}
+	// A browser refuses an ES module or a font that arrives with the wrong type.
+	if ct := c.do("GET", "/static/ui/main.js", nil, nil).Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
+		t.Errorf("module content type = %q", ct)
+	}
+	if ct := c.do("GET", "/static/fonts/bricolage.woff2", nil, nil).Header().Get("Content-Type"); ct != "font/woff2" {
+		t.Errorf("font content type = %q", ct)
+	}
+	if csp := c.do("GET", "/", nil, nil).Header().Get("Content-Security-Policy"); !strings.Contains(csp, "font-src 'self'") || strings.Contains(csp, "unsafe-inline") {
+		t.Errorf("content security policy = %q", csp)
 	}
 	if w := c.do("GET", "/static/index.html", nil, nil); w.Code != 404 {
 		t.Errorf("template should not be served raw: %d", w.Code)
