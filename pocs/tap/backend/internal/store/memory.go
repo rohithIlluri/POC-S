@@ -31,6 +31,9 @@ type Memory struct {
 	rounds   map[[2]string]PropsRound
 	votes    []PropsVote
 	attempts []Attempt
+	otps     map[string]OTP
+	relays   map[string]Relay
+	secrets  map[string]string
 	players  map[[2]string]GamePlayer // (user, week)
 	outbreak map[[2]string]time.Time  // (week, cell)
 }
@@ -46,7 +49,7 @@ func NewMemory() *Memory {
 		devices: map[string]Device{}, nonces: map[string]Nonce{}, pending: map[string][]PendingClaim{},
 		taps: map[string]Tap{}, tapByKey: map[string]string{}, edges: map[[2]string]Edge{},
 		meta: map[[2]string]EdgeMeta{}, blocks: map[[2]string]bool{}, events: map[string]Event{},
-		rounds: map[[2]string]PropsRound{}, players: map[[2]string]GamePlayer{}, outbreak: map[[2]string]time.Time{},
+		rounds: map[[2]string]PropsRound{}, players: map[[2]string]GamePlayer{}, otps: map[string]OTP{}, relays: map[string]Relay{}, secrets: map[string]string{}, outbreak: map[[2]string]time.Time{},
 	}
 }
 
@@ -150,6 +153,34 @@ func (t *memTx) DeleteUser(id string) {
 	}
 }
 
+func (t *memTx) OTP(h string) (OTP, bool) { o, ok := t.otps[h]; return o, ok }
+func (t *memTx) PutOTP(o OTP)             { t.otps[o.PhoneHash] = o }
+func (t *memTx) DeleteOTP(h string)       { delete(t.otps, h) }
+
+func (t *memTx) PruneOTPs(windowBefore time.Time) {
+	for h, o := range t.otps {
+		if o.Window.Before(windowBefore) {
+			delete(t.otps, h)
+		}
+	}
+}
+
+func (t *memTx) Relay(to string) (Relay, bool) { r, ok := t.relays[to]; return r, ok }
+
+func (t *memTx) PutRelay(r Relay) {
+	if _, ok := t.relays[r.ToNonce]; !ok { // first scan wins
+		t.relays[r.ToNonce] = r
+	}
+}
+
+func (t *memTx) Secret(name string, make func() string) string {
+	if v, ok := t.secrets[name]; ok {
+		return v
+	}
+	t.secrets[name] = make()
+	return t.secrets[name]
+}
+
 func clonePlayer(p GamePlayer) GamePlayer { p.Allies = slices.Clone(p.Allies); return p }
 
 func (t *memTx) GamePlayer(userID, week string) (GamePlayer, bool) {
@@ -222,6 +253,11 @@ func (t *memTx) PruneHandshakes(before time.Time) {
 	for v, n := range t.nonces {
 		if n.IssuedAt.Before(before) {
 			delete(t.nonces, v)
+		}
+	}
+	for k, r := range t.relays {
+		if r.CreatedAt.Before(before) {
+			delete(t.relays, k)
 		}
 	}
 	for k, list := range t.pending {

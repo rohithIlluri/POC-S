@@ -165,7 +165,10 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request, userID stri
 		writeErr(w, pairErr)
 	case matched != nil:
 		if fresh {
-			s.enqueueTap(matched.ID)
+			select {
+			case <-s.enqueueTap(matched.ID):
+			case <-time.After(3 * time.Second):
+			}
 			rec("matched", "")
 		} else {
 			rec("retry", "")
@@ -305,7 +308,7 @@ func (s *Server) checkPair(tx store.Tx, mine, partner store.PendingClaim, now ti
 	if absDur(at(mine).Sub(at(partner))) > s.cfg.MaxSkew {
 		return fail(400, "timing_mismatch", "the phones measured more than %s apart", s.cfg.MaxSkew)
 	}
-	if mine.Claim.Geohash[:6] != partner.Claim.Geohash[:6] {
+	if protocol.GeohashDistanceM(mine.Claim.Geohash, partner.Claim.Geohash) > s.cfg.MaxApartM {
 		return fail(400, "location_mismatch", "the phones reported different places")
 	}
 	// The partner claim was checked when it arrived; recheck what may have

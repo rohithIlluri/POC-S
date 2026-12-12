@@ -29,19 +29,22 @@ type Config struct {
 	ClaimPoll            time.Duration // how often a waiting claim checks the store, for partners handled by another instance
 	MaxSkew              time.Duration // allowed gap between the two measurements
 	MaxDistanceCM        map[protocol.Transport]int
+	MaxApartM            float64 // the two phones' reported cells may be at most this far apart (GPS is coarse indoors)
 	TapsPerDevicePerHour int
 	SessionTTL           time.Duration
 	EventMinTaps         int // taps nearby within EventWindow that form an event
 	EventWindow          time.Duration
-	ReportsToFreeze      int    // distinct reporters that freeze tapping
-	PropsPollsPerWeek    int    // polls in a weekly Props round
-	PropsOptions         int    // connections offered per poll
-	PropsMinConnections  int    // Props unlocks at this many connections
-	PropsHintMin         int    // an event hint needs this many of the user's connections there
-	GameAllies           int    // Outbreak: distinct non-zombies a human taps to become immune
-	AdminToken           string // bearer token for /v1/admin/stats; empty disables it
-	DevOTP               bool   // return OTP codes in the response instead of sending SMS
-	PhoneSalt            []byte // HMAC key for phone hashes
+	ReportsToFreeze      int       // distinct reporters that freeze tapping
+	PropsPollsPerWeek    int       // polls in a weekly Props round
+	PropsOptions         int       // connections offered per poll
+	PropsMinConnections  int       // Props unlocks at this many connections
+	PropsHintMin         int       // an event hint needs this many of the user's connections there
+	GameAllies           int       // Outbreak: distinct non-zombies a human taps to become immune
+	AdminToken           string    // bearer token for /v1/admin/stats; empty disables it
+	DevOTP               bool      // return OTP codes in the response instead of sending SMS
+	SMS                  SMSSender // sends sign-in codes when DevOTP is off
+	Persistent           bool      // the store survives restarts; reported to clients by /v1/status
+	PhoneSalt            []byte    // HMAC key for phone hashes
 	ReceiptKey           *ecdsa.PrivateKey
 	Attest               AttestVerifier
 	Static               fs.FS // optional web demo served at /
@@ -69,6 +72,7 @@ func DefaultConfig() (Config, error) {
 			protocol.TransportBLEUltrasonic: 30,
 			protocol.TransportQRBLE:         50,
 		},
+		MaxApartM:            1500,
 		TapsPerDevicePerHour: 60,
 		SessionTTL:           30 * 24 * time.Hour,
 		EventMinTaps:         5,
@@ -87,18 +91,16 @@ func DefaultConfig() (Config, error) {
 }
 
 type Server struct {
-	cfg        Config
-	st         store.Store
-	mux        *http.ServeMux
-	mu         sync.Mutex
-	wait       map[string]map[string]chan matchResult // pair key → device → waiting claim
-	otps       map[string]otpEntry
-	otpSweepAt int
-	keyID      string // receipt public key, base64url
+	cfg   Config
+	st    store.Store
+	mux   *http.ServeMux
+	mu    sync.Mutex
+	wait  map[string]map[string]chan matchResult // pair key → device → waiting claim
+	keyID string                                 // receipt public key, base64url
 
 	queueMu     sync.Mutex
 	queueClosed bool
-	tapCreated  chan string    // committed tap ids for the event worker
+	tapCreated  chan queuedTap // committed taps for the event worker
 	eventsIdle  sync.WaitGroup // taps queued but not yet processed
 	workerDone  chan struct{}
 	stopJanitor chan struct{}
@@ -115,8 +117,8 @@ func New(cfg Config, st store.Store) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, st: st, mux: http.NewServeMux(), wait: map[string]map[string]chan matchResult{}, otps: map[string]otpEntry{}, otpSweepAt: 1024, keyID: pub}
-	s.tapCreated = make(chan string, 1<<16)
+	s := &Server{cfg: cfg, st: st, mux: http.NewServeMux(), wait: map[string]map[string]chan matchResult{}, keyID: pub}
+	s.tapCreated = make(chan queuedTap, 1<<16)
 	s.workerDone = make(chan struct{})
 	s.stopJanitor = make(chan struct{})
 	go s.runEventWorker()
@@ -130,6 +132,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.Serve
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	s.mux.HandleFunc("GET /v1/receipt-key", s.handleReceiptKey)
+	s.mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, _ *http.Request) {
+		// What the app should tell people about this deployment.
+		writeJSON(w, 200, map[string]bool{"preview_signin": s.cfg.DevOTP, "persistent": s.cfg.Persistent, "sms": s.cfg.SMS != nil})
+	})
 
 	s.mux.HandleFunc("POST /v1/auth/otp/start", s.handleOTPStart)
 	s.mux.HandleFunc("POST /v1/auth/otp/verify", s.handleOTPVerify)
@@ -140,6 +146,8 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("POST /v1/tap/nonce", s.authed(s.handleNonce))
 	s.mux.HandleFunc("POST /v1/tap/claim", s.authed(s.handleClaim))
+	s.mux.HandleFunc("POST /v1/tap/relay", s.authed(s.handleRelayPost))
+	s.mux.HandleFunc("GET /v1/tap/relay", s.authed(s.handleRelayGet))
 
 	s.mux.HandleFunc("GET /v1/people", s.authed(s.handlePeople))
 	s.mux.HandleFunc("PUT /v1/people/{id}/note", s.authed(s.handleNote))

@@ -15,17 +15,29 @@ import (
 // The queue is in-process, so taps queued when the process stops are not
 // assigned. The Pub/Sub version gets at-least-once delivery instead.
 
-func (s *Server) enqueueTap(id string) {
+// enqueueTap queues a committed tap and returns a channel closed once the
+// worker has processed it. The claim handler waits on it before answering:
+// on serverless hosting an instance may be frozen as soon as it has no
+// request in flight, so work left for after the response might never run.
+func (s *Server) enqueueTap(id string) <-chan struct{} {
+	done := make(chan struct{})
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	if s.queueClosed {
 		// A claim that outlived shutdown's grace period: assign it here
 		// rather than send on the closed queue.
 		s.processTap(id)
-		return
+		close(done)
+		return done
 	}
 	s.eventsIdle.Add(1)
-	s.tapCreated <- id
+	s.tapCreated <- queuedTap{id, done}
+	return done
+}
+
+type queuedTap struct {
+	id   string
+	done chan struct{}
 }
 
 // runJanitor prunes nonces and pending claims too old to matter: an old
@@ -46,15 +58,20 @@ func (s *Server) runJanitor() {
 
 func (s *Server) pruneHandshakes() {
 	cutoff := s.cfg.Now().Add(-(s.cfg.NonceTTL + s.cfg.ClaimWait + time.Minute))
-	if err := s.st.Tx(func(tx store.Tx) error { tx.PruneHandshakes(cutoff); return nil }); err != nil {
+	if err := s.st.Tx(func(tx store.Tx) error {
+		tx.PruneHandshakes(cutoff)
+		tx.PruneOTPs(s.cfg.Now().Add(-otpWindow))
+		return nil
+	}); err != nil {
 		s.cfg.Logf("prune handshakes: %v", err)
 	}
 }
 
 func (s *Server) runEventWorker() {
 	defer close(s.workerDone)
-	for id := range s.tapCreated {
-		s.processTap(id)
+	for q := range s.tapCreated {
+		s.processTap(q.id)
+		close(q.done)
 		s.eventsIdle.Done()
 	}
 }

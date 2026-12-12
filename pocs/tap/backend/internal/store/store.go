@@ -150,6 +150,30 @@ type PropsVote struct {
 	CreatedAt time.Time
 }
 
+// OTP tracks one phone number's sign-in codes within a rolling window. It
+// is keyed by the phone's salted hash and holds only a hash of the code, so
+// the table never contains a phone number or a usable code.
+type OTP struct {
+	PhoneHash string
+	CodeHash  string
+	Expires   time.Time
+	Attempts  int // wrong guesses in this window, across codes
+	Window    time.Time
+	Starts    int
+	LastStart time.Time
+}
+
+// Relay carries the second half of a QR tap: the phone that scanned a QR
+// code posts its nonce and ephemeral key for the phone that showed it. It is
+// transport only; the signed claims still prove the handshake.
+type Relay struct {
+	ToNonce   string // the nonce in the QR code
+	FromUser  string
+	Nonce     string
+	EphPub    string
+	CreatedAt time.Time
+}
+
 // GameState is a player's side in one week of Outbreak.
 type GameState string
 
@@ -200,7 +224,16 @@ type Tx interface {
 	Nonce(value string) (Nonce, bool)
 	PutNonce(Nonce)
 
-	PruneHandshakes(before time.Time) // drop nonces issued and pending claims received before
+	PruneHandshakes(before time.Time) // drop nonces, pending claims and relays older than before
+	OTP(phoneHash string) (OTP, bool)
+	PutOTP(OTP)
+	DeleteOTP(phoneHash string)
+	PruneOTPs(windowBefore time.Time)
+	Relay(toNonce string) (Relay, bool)
+	PutRelay(Relay)
+	// Secret returns the server secret named name, storing make() under it
+	// first if there is none, so every instance agrees on one value.
+	Secret(name string, make func() string) string
 	PendingClaims(pairKey string) []PendingClaim
 	PutPendingClaim(PendingClaim)
 	DeletePendingClaim(pairKey, deviceID string)

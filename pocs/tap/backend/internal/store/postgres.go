@@ -286,6 +286,49 @@ func (t *pgTx) PutNonce(n Nonce) {
 func (t *pgTx) PruneHandshakes(before time.Time) {
 	t.exec(`DELETE FROM nonces WHERE issued_at < $1`, before)
 	t.exec(`DELETE FROM pending_claims WHERE received_at < $1`, before)
+	t.exec(`DELETE FROM tap_relays WHERE created_at < $1`, before)
+}
+
+func (t *pgTx) OTP(h string) (OTP, bool) {
+	o := OTP{PhoneHash: h}
+	ok := t.one(func(r pgx.Row) error {
+		return r.Scan(&o.CodeHash, &o.Expires, &o.Attempts, &o.Window, &o.Starts, &o.LastStart)
+	}, `SELECT code_hash, expires, attempts, window_start, starts, last_start FROM otps WHERE phone_hash = $1`, h)
+	return o, ok
+}
+
+func (t *pgTx) PutOTP(o OTP) {
+	t.exec(`INSERT INTO otps (phone_hash, code_hash, expires, attempts, window_start, starts, last_start) VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (phone_hash) DO UPDATE SET code_hash = $2, expires = $3, attempts = $4, window_start = $5, starts = $6, last_start = $7`,
+		o.PhoneHash, o.CodeHash, o.Expires, o.Attempts, o.Window, o.Starts, o.LastStart)
+}
+
+func (t *pgTx) DeleteOTP(h string) { t.exec(`DELETE FROM otps WHERE phone_hash = $1`, h) }
+
+func (t *pgTx) PruneOTPs(windowBefore time.Time) {
+	t.exec(`DELETE FROM otps WHERE window_start < $1`, windowBefore)
+}
+
+func (t *pgTx) Relay(to string) (Relay, bool) {
+	r := Relay{ToNonce: to}
+	ok := t.one(func(row pgx.Row) error { return row.Scan(&r.FromUser, &r.Nonce, &r.EphPub, &r.CreatedAt) },
+		`SELECT from_user, nonce, eph_pub, created_at FROM tap_relays WHERE to_nonce = $1`, to)
+	return r, ok
+}
+
+func (t *pgTx) PutRelay(r Relay) {
+	t.exec(`INSERT INTO tap_relays (to_nonce, from_user, nonce, eph_pub, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+		r.ToNonce, r.FromUser, r.Nonce, r.EphPub, r.CreatedAt)
+}
+
+func (t *pgTx) Secret(name string, make func() string) string {
+	var v string
+	if t.one(func(r pgx.Row) error { return r.Scan(&v) }, `SELECT value FROM server_secrets WHERE name = $1`, name) {
+		return v
+	}
+	t.exec(`INSERT INTO server_secrets (name, value) VALUES ($1, $2) ON CONFLICT DO NOTHING`, name, make())
+	t.one(func(r pgx.Row) error { return r.Scan(&v) }, `SELECT value FROM server_secrets WHERE name = $1`, name)
+	return v
 }
 
 func (t *pgTx) PendingClaims(k string) []PendingClaim {

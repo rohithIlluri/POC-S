@@ -1,6 +1,9 @@
 package protocol
 
-import "strings"
+import (
+	"math"
+	"strings"
+)
 
 const geohashAlphabet = "0123456789bcdefghjkmnpqrstuvwxyz"
 
@@ -46,4 +49,42 @@ func isGeohash(s string) bool {
 		}
 	}
 	return true
+}
+
+// GeohashCenter decodes a geohash to the centre of its cell.
+func GeohashCenter(gh string) (lat, lon float64) {
+	latLo, latHi, lonLo, lonHi := -90.0, 90.0, -180.0, 180.0
+	even := true
+	for _, r := range gh {
+		v := strings.IndexRune(geohashAlphabet, r)
+		for bit := 4; bit >= 0; bit-- {
+			on := v>>bit&1 == 1
+			if even {
+				if mid := (lonLo + lonHi) / 2; on {
+					lonLo = mid
+				} else {
+					lonHi = mid
+				}
+			} else {
+				if mid := (latLo + latHi) / 2; on {
+					latLo = mid
+				} else {
+					latHi = mid
+				}
+			}
+			even = !even
+		}
+	}
+	return (latLo + latHi) / 2, (lonLo + lonHi) / 2
+}
+
+// GeohashDistanceM is the great-circle distance in metres between the
+// centres of two geohash cells.
+func GeohashDistanceM(a, b string) float64 {
+	lat1, lon1 := GeohashCenter(a)
+	lat2, lon2 := GeohashCenter(b)
+	rad := math.Pi / 180
+	dLat, dLon := (lat2-lat1)*rad, (lon2-lon1)*rad
+	h := math.Sin(dLat/2)*math.Sin(dLat/2) + math.Cos(lat1*rad)*math.Cos(lat2*rad)*math.Sin(dLon/2)*math.Sin(dLon/2)
+	return 2 * 6371000 * math.Asin(math.Sqrt(h))
 }

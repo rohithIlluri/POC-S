@@ -487,7 +487,8 @@ func TestSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.DevOTP, cfg.Logf = true, nil
+	c := &clock{}
+	cfg.DevOTP, cfg.Logf, cfg.Now = true, nil, c.Now
 	boot := func() *httptest.Server {
 		srv, err := server.New(cfg, st)
 		if err != nil {
@@ -508,6 +509,7 @@ func TestSurvivesRestart(t *testing.T) {
 	ra, _ := tap(t, alice, bob)
 	m := mustMatch(t, ra)
 	first.Close()
+	c.Advance(31 * time.Second) // sign-in limits live in the store and survive the restart
 
 	second := boot()
 	again := sim.NewPhone(second.URL, "ignored for returning users")
@@ -1036,8 +1038,7 @@ func TestMatchAcrossInstances(t *testing.T) {
 		return ts
 	}
 	one, two := boot(), boot()
-	// OTP state is per instance, so sign both phones in on instance 1 and
-	// point Bob at instance 2 with the same session.
+	// Sign both phones in on instance 1 and point Bob at instance 2.
 	alice, bob := onboard(t, one, "Alice"), onboard(t, one, "Bob")
 	bob.Base = two.URL
 

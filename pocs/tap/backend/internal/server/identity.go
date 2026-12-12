@@ -35,19 +35,6 @@ func (DevAttest) Verify(_, attestation string) (string, error) {
 	return "", fmt.Errorf("unsupported attestation format")
 }
 
-// otpEntry tracks one phone number's codes within a rolling window. Wrong
-// guesses carry over between codes, so requesting a new code never buys
-// fresh guesses; starts are capped and spaced so nobody can farm codes or
-// flood a victim with SMS.
-type otpEntry struct {
-	code      string
-	expires   time.Time
-	attempts  int // wrong guesses in this window, across codes
-	window    time.Time
-	starts    int
-	lastStart time.Time
-}
-
 var e164 = regexp.MustCompile(`^\+[1-9][0-9]{7,14}$`)
 
 const (
@@ -83,10 +70,17 @@ func (s *Server) handleOTPStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{"sent": true}
-	if s.cfg.DevOTP {
-		resp["dev_code"] = code // no SMS provider in dev: hand the code back
-	} else {
-		s.cfg.Logf("otp for %s issued (SMS provider not configured)", req.Phone[:4]+"…")
+	switch {
+	case s.cfg.DevOTP:
+		resp["dev_code"] = code // no SMS in dev or preview: hand the code back
+	case s.cfg.SMS != nil:
+		if err := s.cfg.SMS.Send(r.Context(), req.Phone, fmt.Sprintf("Your Tap code is %s", code)); err != nil {
+			s.cfg.Logf("sms to %s…: %v", req.Phone[:4], err)
+			writeErr(w, fail(502, "sms_failed", "couldn't send the code; try again shortly"))
+			return
+		}
+	default:
+		s.cfg.Logf("otp for %s… issued but no SMS provider is configured", req.Phone[:4])
 	}
 	writeJSON(w, 200, resp)
 }
@@ -144,54 +138,68 @@ func (s *Server) handleOTPVerify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"token": token, "user": user})
 }
 
+// Sign-in codes live in the store so any instance can verify a code another
+// one issued. Per phone, wrong guesses carry over between codes, so a new
+// code never buys fresh guesses; starts are capped and spaced so nobody can
+// farm codes or flood a victim with SMS.
+
+func (s *Server) codeHash(phoneHash, code string) string {
+	m := hmac.New(sha256.New, s.cfg.PhoneSalt)
+	m.Write([]byte("otp|" + phoneHash + "|" + code))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
 func (s *Server) startOTP(phone, code string) error {
 	now := s.cfg.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e := s.otps[phone]
-	if e.window.IsZero() || now.Sub(e.window) > otpWindow {
-		e = otpEntry{window: now}
-	}
-	switch {
-	case e.attempts >= otpMaxAttempts:
-		return fail(429, "otp_locked", "too many attempts; try again in an hour")
-	case e.starts >= otpMaxStarts:
-		return fail(429, "otp_limit", "too many codes requested; try again in an hour")
-	case !e.lastStart.IsZero() && now.Sub(e.lastStart) < otpCooldown:
-		return fail(429, "otp_cooldown", "wait %s before requesting another code", otpCooldown)
-	}
-	e.code, e.expires, e.lastStart = code, now.Add(otpTTL), now
-	e.starts++
-	s.otps[phone] = e
-	// Drop finished windows once the map has doubled, so it can't grow forever.
-	if len(s.otps) >= s.otpSweepAt {
-		for p, old := range s.otps {
-			if now.Sub(old.window) > otpWindow {
-				delete(s.otps, p)
-			}
+	h := s.phoneHash(phone)
+	return s.st.Tx(func(tx store.Tx) error {
+		e, ok := tx.OTP(h)
+		if !ok || now.Sub(e.Window) > otpWindow {
+			e = store.OTP{PhoneHash: h, Window: now}
 		}
-		s.otpSweepAt = max(1024, 2*len(s.otps))
-	}
-	return nil
+		switch {
+		case e.Attempts >= otpMaxAttempts:
+			return fail(429, "otp_locked", "too many attempts; try again in an hour")
+		case e.Starts >= otpMaxStarts:
+			return fail(429, "otp_limit", "too many codes requested; try again in an hour")
+		case !e.LastStart.IsZero() && now.Sub(e.LastStart) < otpCooldown:
+			return fail(429, "otp_cooldown", "wait %s before requesting another code", otpCooldown)
+		}
+		e.CodeHash, e.Expires, e.LastStart = s.codeHash(h, code), now.Add(otpTTL), now
+		e.Starts++
+		tx.PutOTP(e)
+		return nil
+	})
 }
 
 func (s *Server) checkOTP(phone, code string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.otps[phone]
-	if !ok || e.code == "" || s.cfg.Now().After(e.expires) {
-		return fail(400, "otp_expired", "request a new code")
+	now := s.cfg.Now()
+	h := s.phoneHash(phone)
+	var wrong bool
+	err := s.st.Tx(func(tx store.Tx) error {
+		wrong = false
+		e, ok := tx.OTP(h)
+		if !ok || e.CodeHash == "" || now.After(e.Expires) {
+			return fail(400, "otp_expired", "request a new code")
+		}
+		if e.Attempts >= otpMaxAttempts {
+			return fail(429, "otp_locked", "too many attempts; try again in an hour")
+		}
+		if subtle.ConstantTimeCompare([]byte(e.CodeHash), []byte(s.codeHash(h, code))) != 1 {
+			e.Attempts++
+			tx.PutOTP(e)
+			wrong = true // commit the attempt, then report it
+			return nil
+		}
+		// Spend the code but keep the window, so limits survive a sign-in.
+		e.CodeHash = ""
+		tx.PutOTP(e)
+		return nil
+	})
+	if err == nil && wrong {
+		err = fail(400, "otp_wrong", "wrong code")
 	}
-	if e.attempts >= otpMaxAttempts {
-		return fail(429, "otp_locked", "too many attempts; try again in an hour")
-	}
-	if subtle.ConstantTimeCompare([]byte(e.code), []byte(code)) != 1 {
-		e.attempts++
-		s.otps[phone] = e
-		return fail(400, "otp_wrong", "wrong code")
-	}
-	delete(s.otps, phone)
-	return nil
+	return err
 }
 
 func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request, userID string) {
