@@ -58,7 +58,8 @@ func (s *Server) runJanitor() {
 
 func (s *Server) pruneHandshakes() {
 	cutoff := s.cfg.Now().Add(-(s.cfg.NonceTTL + s.cfg.ClaimWait + time.Minute))
-	if err := s.st.Tx(func(tx store.Tx) error { tx.PruneHandshakes(cutoff); return nil }); err != nil {
+	radarCutoff := s.cfg.Now().Add(-(s.cfg.PingTTL + time.Minute))
+	if err := s.st.Tx(func(tx store.Tx) error { tx.PruneHandshakes(cutoff); tx.PruneRadar(radarCutoff); return nil }); err != nil {
 		s.cfg.Logf("prune handshakes: %v", err)
 	}
 }

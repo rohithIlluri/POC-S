@@ -99,7 +99,7 @@ button:disabled { cursor: default; opacity: 0.4; }
 .small { font-size: 12px; color: var(--muted); }
 .center { text-align: center; }
 
-.tabs { display: grid; grid-template-columns: repeat(4, 1fr); padding: 6px 8px 14px; border-top: 1px solid var(--line); }
+.tabs { display: grid; grid-template-columns: repeat(var(--n, 4), 1fr); padding: 6px 8px 14px; border-top: 1px solid var(--line); }
 .tabs button { background: none; border: 0; color: var(--muted); padding: 6px 0; display: grid; justify-items: center; gap: 3px; font-size: 11px; }
 .tabs svg { width: 22px; height: 22px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .tabs button[aria-selected="true"] { color: var(--ink); }
@@ -209,12 +209,45 @@ body.app { background: var(--bg); color: var(--ink); }
 }
 .phone.full .tabs { padding-bottom: max(14px, env(safe-area-inset-bottom)); }
 .phone a { color: var(--muted); }
-.qr-wrap { display: grid; place-items: center; margin: 24px 0 14px; }
-.qr, .cam {
-  width: min(72vw, 280px); aspect-ratio: 1; border-radius: 22px; display: block;
-  box-shadow: 0 0 0 4px var(--bg), 0 0 0 6px color-mix(in srgb, var(--side) 60%, transparent);
-}
-.qr { background: #fff; image-rendering: pixelated; }
-.cam { object-fit: cover; background: var(--surface); }
 .go.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
 .top a { color: inherit; }
+
+/* ---- Radar ---- */
+.brand { font-weight: 800; letter-spacing: -0.03em; color: var(--ink); font-size: 15px; }
+.status-right { display: inline-flex; align-items: center; gap: 12px; }
+.me {
+  width: 30px; height: 30px; border-radius: 50%; border: 0; display: grid; place-items: center;
+  background: var(--surface); box-shadow: inset 0 0 0 1.5px var(--side); font-weight: 700; font-size: 13px;
+}
+.radar {
+  position: relative; width: min(64vw, 240px); aspect-ratio: 1; margin: 18px auto 10px; border-radius: 50%; overflow: hidden;
+  background:
+    radial-gradient(circle, transparent 32%, color-mix(in srgb, var(--side) 18%, transparent) 33%, transparent 34%),
+    radial-gradient(circle, transparent 65%, color-mix(in srgb, var(--side) 14%, transparent) 66%, transparent 67%),
+    radial-gradient(circle, color-mix(in srgb, var(--side) 6%, transparent), transparent 70%);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--side) 25%, transparent);
+}
+.sweep {
+  position: absolute; inset: 0; border-radius: 50%;
+  background: conic-gradient(from 0deg, color-mix(in srgb, var(--side) 35%, transparent), transparent 25%);
+  animation: sweep 3s linear infinite;
+}
+@keyframes sweep { to { transform: rotate(1turn); } }
+.radar-dot { position: absolute; left: 50%; top: 50%; width: 12px; height: 12px; margin: -6px; border-radius: 50%; background: var(--side); box-shadow: 0 0 0 6px color-mix(in srgb, var(--side) 20%, transparent); }
+.radar.idle { opacity: 0.5; margin: 0 auto 8px; width: min(40vw, 160px); }
+@media (prefers-reduced-motion: reduce) { .sweep { animation: none; } }
+.radar-list { min-height: 120px; }
+.radar-empty { font-weight: 600; margin: 18px 0 2px; }
+.pill { border: 0; border-radius: 999px; padding: 8px 16px; font-weight: 600; background: var(--ink); color: var(--bg); flex: none; }
+.pill.waiting { background: var(--surface); color: var(--muted); }
+.row-buttons { display: inline-flex; align-items: center; gap: 2px; }
+.row.incoming .name { color: var(--side); }
+.row.incoming .pill { background: var(--side); }
+
+/* Tap: start screen */
+.home { text-align: center; padding: 5vh 0 20px; }
+.home h2 { margin: 0; font-size: 22px; color: var(--muted); font-weight: 600; }
+.home-title { font-size: 38px; font-weight: 800; letter-spacing: -0.04em; margin: 2px 0 12px; color: var(--side); }
+.home .sub { max-width: 280px; margin: 0 auto; }
+.go + .go { margin-top: 10px; }
+.home-move { margin-top: 22px; }

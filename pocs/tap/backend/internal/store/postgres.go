@@ -678,3 +678,90 @@ func (t *pgTx) OutbreakStarted(week, cell string) bool {
 func (t *pgTx) PutOutbreak(week, cell string, at time.Time) {
 	t.exec(`INSERT INTO outbreaks (week, cell, started_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, week, cell, at)
 }
+
+func (t *pgTx) PutPresence(p Presence) {
+	t.exec(`INSERT INTO radar_presence (user_id, device_id, geohash, lat, lon, updated_at) VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (user_id) DO UPDATE SET device_id = $2, geohash = $3, lat = $4, lon = $5, updated_at = $6`,
+		p.UserID, p.DeviceID, p.Geohash, p.Lat, p.Lon, p.UpdatedAt)
+}
+
+const presenceCols = `user_id, device_id, geohash, lat, lon, updated_at`
+
+func scanPresence(p *Presence) func(pgx.Row) error {
+	return func(row pgx.Row) error {
+		return row.Scan(&p.UserID, &p.DeviceID, &p.Geohash, &p.Lat, &p.Lon, &p.UpdatedAt)
+	}
+}
+
+func (t *pgTx) Presence(userID string) (Presence, bool) {
+	var p Presence
+	ok := t.one(scanPresence(&p), `SELECT `+presenceCols+` FROM radar_presence WHERE user_id = $1`, userID)
+	return p, ok
+}
+
+func (t *pgTx) DeletePresence(userID string) {
+	t.exec(`DELETE FROM radar_presence WHERE user_id = $1`, userID)
+}
+
+func (t *pgTx) PresenceNear(minLat, maxLat, minLon, maxLon float64, since time.Time) []Presence {
+	var out []Presence
+	t.many(func(rows pgx.Rows) error {
+		var p Presence
+		if err := scanPresence(&p)(rows); err != nil {
+			return err
+		}
+		out = append(out, p)
+		return nil
+	}, `SELECT `+presenceCols+` FROM radar_presence
+		WHERE updated_at >= $1 AND lat BETWEEN $2 AND $3 AND lon BETWEEN $4 AND $5 ORDER BY user_id`,
+		since, minLat, maxLat, minLon, maxLon)
+	return out
+}
+
+func (t *pgTx) PutPing(p Ping) {
+	t.exec(`INSERT INTO radar_pings (from_user, to_user, device_id, created_at, tap_id) VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (from_user, to_user) DO UPDATE SET device_id = $3, created_at = $4, tap_id = $5`,
+		p.From, p.To, p.DeviceID, p.CreatedAt, p.TapID)
+}
+
+const pingCols = `from_user, to_user, device_id, created_at, tap_id`
+
+func scanPing(p *Ping) func(pgx.Row) error {
+	return func(row pgx.Row) error { return row.Scan(&p.From, &p.To, &p.DeviceID, &p.CreatedAt, &p.TapID) }
+}
+
+func (t *pgTx) Ping(from, to string) (Ping, bool) {
+	var p Ping
+	ok := t.one(scanPing(&p), `SELECT `+pingCols+` FROM radar_pings WHERE from_user = $1 AND to_user = $2`, from, to)
+	return p, ok
+}
+
+func (t *pgTx) DeletePing(from, to string) {
+	t.exec(`DELETE FROM radar_pings WHERE from_user = $1 AND to_user = $2`, from, to)
+}
+
+func (t *pgTx) pings(where string, args ...any) []Ping {
+	var out []Ping
+	t.many(func(rows pgx.Rows) error {
+		var p Ping
+		if err := scanPing(&p)(rows); err != nil {
+			return err
+		}
+		out = append(out, p)
+		return nil
+	}, `SELECT `+pingCols+` FROM radar_pings WHERE `+where+` ORDER BY created_at`, args...)
+	return out
+}
+
+func (t *pgTx) PingsTo(userID string, since time.Time) []Ping {
+	return t.pings(`to_user = $1 AND created_at >= $2`, userID, since)
+}
+
+func (t *pgTx) PingsFrom(userID string, since time.Time) []Ping {
+	return t.pings(`from_user = $1 AND created_at >= $2`, userID, since)
+}
+
+func (t *pgTx) PruneRadar(before time.Time) {
+	t.exec(`DELETE FROM radar_presence WHERE updated_at < $1`, before)
+	t.exec(`DELETE FROM radar_pings WHERE created_at < $1`, before)
+}

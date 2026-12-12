@@ -217,13 +217,16 @@ func (s *Server) handleBlock(w http.ResponseWriter, r *http.Request, userID stri
 		writeErr(w, err)
 		return
 	}
+	// Anyone can be blocked, connection or not: a stranger on the radar too.
 	err := s.st.Tx(func(tx store.Tx) error {
-		e, err := connected(tx, userID, req.UserID, false)
-		if err != nil {
-			return err
+		if req.UserID == userID {
+			return fail(400, "self_block", "you can't block yourself")
+		}
+		if _, ok := tx.User(req.UserID); !ok {
+			return fail(404, "not_found", "no such person")
 		}
 		tx.PutBlock(userID, req.UserID)
-		if e.Status == store.EdgeActive {
+		if e, ok := tx.Edge(store.Pair(userID, req.UserID)); ok && e.Status == store.EdgeActive {
 			removeEdge(tx, e, userID)
 		}
 		return nil

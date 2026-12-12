@@ -161,6 +161,25 @@ type Relay struct {
 	CreatedAt time.Time
 }
 
+// Presence says a user has the radar open, and roughly where: the centre
+// of a geohash-8 cell (about 38 x 19 m), never the phone's own fix.
+type Presence struct {
+	UserID    string
+	DeviceID  string
+	Geohash   string // 8 characters
+	Lat, Lon  float64
+	UpdatedAt time.Time
+}
+
+// Ping is one person tapping another on the radar. Two pings, one each
+// way, make a connection; TapID is set on both once they have.
+type Ping struct {
+	From, To  string
+	DeviceID  string // the sender's device
+	CreatedAt time.Time
+	TapID     string
+}
+
 // GameState is a player's side in one week of Outbreak.
 type GameState string
 
@@ -216,6 +235,18 @@ type Tx interface {
 	// Secret returns the server secret named name, storing make() under it
 	// first if there is none, so every instance agrees on one value.
 	Secret(name string, make func() string) string
+	PutPresence(Presence)
+	Presence(userID string) (Presence, bool)
+	DeletePresence(userID string)
+	// PresenceNear lists presence updated since since inside a lat/lon box.
+	PresenceNear(minLat, maxLat, minLon, maxLon float64, since time.Time) []Presence
+	PutPing(Ping)
+	Ping(from, to string) (Ping, bool)
+	DeletePing(from, to string)
+	PingsTo(userID string, since time.Time) []Ping
+	PingsFrom(userID string, since time.Time) []Ping
+	PruneRadar(before time.Time) // drop presence and pings older than before
+
 	PendingClaims(pairKey string) []PendingClaim
 	PutPendingClaim(PendingClaim)
 	DeletePendingClaim(pairKey, deviceID string)

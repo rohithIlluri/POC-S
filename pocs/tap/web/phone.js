@@ -178,16 +178,13 @@ export class Phone {
   render() {
     if (!this.root) return;
     const screen = h('div', { class: 'screen' });
-    this.root.replaceChildren(
-      h('div', { class: 'status' }, h('span', {}, this.label), h('span', { class: 'side' }, ...this.sideLabel())),
-      screen,
-    );
+    this.root.replaceChildren(this.statusBar(), screen);
     this.root.dataset.side = this.side;
     if (!this.ready) return this.renderOnboarding(screen);
     const views = { tap: this.renderTap, people: this.renderPeople, play: this.renderPlay, you: this.renderYou };
     Promise.resolve(views[this.tab].call(this, screen)).catch((e) => screen.append(h('p', { class: 'empty' }, e.message)));
-    const tabs = h('nav', { class: 'tabs', role: 'tablist' });
-    for (const [id, name] of [['tap', 'Tap'], ['people', 'People'], ['play', 'Play'], ['you', 'You']]) {
+    const tabs = h('nav', { class: 'tabs', role: 'tablist', style: `--n:${this.tabList().length}` });
+    for (const [id, name] of this.tabList()) {
       tabs.append(h('button', {
         role: 'tab', 'aria-selected': String(this.tab === id),
         onclick: () => { this.tab = id; this.open = null; this.render(); },
@@ -195,6 +192,12 @@ export class Phone {
     }
     this.root.append(tabs);
   }
+
+  statusBar() {
+    return h('div', { class: 'status' }, h('span', {}, this.label), h('span', { class: 'side' }, ...this.sideLabel()));
+  }
+
+  tabList() { return [['tap', 'Tap'], ['people', 'People'], ['play', 'Play'], ['you', 'You']]; }
 
   renderOnboarding(screen) {
     const name = h('input', { class: 'text', value: this.defaults.name, maxlength: '40', 'aria-label': 'Name', placeholder: 'Name' });
