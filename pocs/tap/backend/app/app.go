@@ -39,8 +39,10 @@ func Run(o Options) error {
 		}
 		defer pg.Close()
 		st = pg
+		cfg.Store = "postgres"
 		log.Print("store: postgres, shared by every instance; holds only expiring rows")
 	} else {
+		cfg.Store = "memory"
 		log.Print("store: in-memory, for a single instance")
 	}
 

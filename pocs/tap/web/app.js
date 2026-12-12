@@ -9,7 +9,7 @@
 // Browsers can't use Bluetooth to find each other, so "nearby" comes from
 // location: a geohash-8 cell (about 38 x 19 m). Your coordinates never
 // leave the phone; others only see "here" or "nearby".
-import { newIdentity, signRequest, seal, open, deviceId, verifyText } from './crypto.js';
+import { newIdentity, signRequest, seal, open, deviceId, verifyText, b64 } from './crypto.js';
 import { thisWeek, meet, SIDES, ALLIES_FOR_IMMUNITY } from './game.js';
 import { geohash } from './geo.js';
 
@@ -21,6 +21,12 @@ const MAX_TEXT = 500;
 const MAX_NAME = 40;
 const LINK = /(https?:\/\/|www\.|\b[a-z0-9-]+\.(com|net|org|io|co|me|app|ly|gg)\b)/i;
 const ICEBREAKERS = ['Hey 👋', 'What brings you here?', 'Grab a coffee?'];
+// Phones sleep, and the server keeps mail for only 10 minutes, so anything
+// that matters is resent until the other phone says it arrived.
+const RETRY_FIRST_MS = 12000;
+const RETRY_MAX_MS = 5 * 60 * 1000;
+const OUTBOX_TTL_MS = 24 * 60 * 60 * 1000;
+const PERMANENT = ['hidden', 'bad_recipient', 'bad_payload'];
 
 // ---- this phone's storage ----
 
@@ -95,6 +101,54 @@ async function send(p, msg) {
   return api('POST', '/v1/send', { to: p.device, payload });
 }
 const sendQuietly = (p, msg) => send(p, msg).catch(() => {});
+
+const newId = () => b64.encode(crypto.getRandomValues(new Uint8Array(9)));
+
+// sendReliably queues msg for p and sends it now. It stays queued, and is
+// resent with backoff, until p acks it. Only errors that a retry can't fix
+// are thrown.
+async function sendReliably(p, msg) {
+  msg.id = newId();
+  const item = { id: msg.id, msg, at: Date.now(), last: 0, wait: RETRY_FIRST_MS, sent: false };
+  (p.out ||= []).push(item);
+  save();
+  await attempt(p, item, true);
+  return msg.id;
+}
+
+async function attempt(p, item, firstTime = false) {
+  item.last = Date.now();
+  if (!firstTime) item.wait = Math.min(item.wait * 2, RETRY_MAX_MS);
+  try {
+    await send(p, item.msg);
+    item.sent = true;
+  } catch (e) {
+    if (!PERMANENT.includes(e.code)) return; // offline or rate limited: try again later
+    p.out = (p.out || []).filter((o) => o !== item);
+    if (firstTime) throw e;
+  }
+}
+
+let retrying = false;
+async function retryTick() {
+  if (retrying) return false;
+  retrying = true;
+  let any = false;
+  const now = Date.now();
+  try {
+    for (const p of Object.values(S.peers)) {
+      if (!p.out?.length) continue;
+      const keep = p.out.filter((o) => now - o.at < OUTBOX_TTL_MS);
+      if (keep.length !== p.out.length) { p.out = keep; any = true; }
+      for (const item of p.out.slice(0, 5)) {
+        if (now - item.last >= item.wait) { await attempt(p, item); any = true; }
+      }
+    }
+  } finally {
+    retrying = false;
+  }
+  return any;
+}
 
 function onHidden() {
   S.hidden = true;
@@ -176,10 +230,13 @@ async function inboxTick() {
   if (inboxBusy || !S.me) return;
   inboxBusy = true;
   let got = false;
+  const acks = new Map(); // device -> { device, boxKey, ids }
   try {
     const { mail } = await api('POST', '/v1/inbox');
-    for (const m of mail || []) got = (await receive(m)) || got;
+    for (const m of mail || []) got = (await receive(m, acks)) || got;
   } catch { /* offline or busy; try again soon */ }
+  for (const a of acks.values()) sendQuietly(a, { t: 'ack', ids: a.ids.slice(0, 100) });
+  if (await retryTick()) save();
   inboxBusy = false;
   if (expireAsks()) got = true;
   if (got) changed();
@@ -190,13 +247,49 @@ function inboxLoop() {
 
 const talking = (p) => !!p && (p.state === 'chat' || p.state === 'connected');
 
-async function receive(m) {
+async function receive(m, acks) {
   if (S.blocks.includes(m.from)) return false;
   const got = await open(S.me, m.from, m.from_key, m.payload);
   if (!got) return false;
   const { msg, box } = got;
   let p = S.peers[m.from];
   const now = Date.now();
+
+  if (msg.t === 'ack') return gotAck(p, msg.ids);
+  if (typeof msg.id === 'string') {
+    // Ack everything, even what we drop or already have, so they stop resending.
+    if (!acks.has(m.from)) acks.set(m.from, { device: m.from, boxKey: p?.boxKey || box, ids: [] });
+    acks.get(m.from).ids.push(msg.id);
+    if (p?.got?.includes(msg.id)) return false;
+  }
+  const handled = await handle(p, m, msg, box, now);
+  p = S.peers[m.from];
+  if (handled && p && typeof msg.id === 'string') {
+    (p.got ||= []).push(msg.id);
+    if (p.got.length > 300) p.got.splice(0, p.got.length - 300);
+  }
+  return handled;
+}
+
+function gotAck(p, ids) {
+  if (!p || !Array.isArray(ids)) return false;
+  const done = new Set(ids);
+  const before = p.out?.length || 0;
+  p.out = (p.out || []).filter((o) => !done.has(o.id));
+  let any = p.out.length !== before;
+  for (const msg of p.msgs) if (msg.id && done.has(msg.id) && !msg.ok) { msg.ok = true; any = true; }
+  return any;
+}
+
+// They're already talking to us, so the yes they sent got lost.
+function impliedYes(p) {
+  if (p?.state !== 'asked') return;
+  p.state = 'chat';
+  p.msgs.push(sys(`${p.name} said yes.`));
+}
+
+async function handle(p, m, msg, box, now) {
+  if (msg.t === 'msg' || msg.t === 'connect') impliedYes(p);
   switch (msg.t) {
     case 'hi':
       if (p?.state === 'asked') { // we both said hi
@@ -227,25 +320,36 @@ async function receive(m) {
       if (!talking(p) || typeof msg.text !== 'string') return false;
       const text = msg.text.slice(0, MAX_TEXT).trim();
       if (!text) return false;
-      p.msgs.push({ mine: false, text, at: now });
+      p.msgs.push({ mine: false, text, at: now, id: msg.id });
       if (S.chat !== p.device) p.unread = (p.unread || 0) + 1;
       notify(p.name, text, p.device);
       if (S.chat !== p.device || document.hidden) buzz();
       break;
     }
     case 'connect':
+      if (p?.state === 'connected') {
+        // We're connected but they're still waiting: our Connect never reached them.
+        sendReliably(p, { t: 'connected', side: p.myConnect || S.game.side }).catch(() => {});
+        return true;
+      }
       if (p?.state !== 'chat') return false;
-      p.theirConnect = SIDES.includes(msg.side) ? msg.side : 'human';
-      if (!p.myConnect) {
+      if (!p.theirConnect && !p.myConnect) {
         p.msgs.push(sys(`${p.name} wants to connect.`));
         notify(`${p.name} wants to connect`, 'Press Connect to keep each other.', p.device);
       }
+      p.theirConnect = SIDES.includes(msg.side) ? msg.side : 'human';
+      await maybeConnected(p);
+      break;
+    case 'connected': // the answer to a Connect that arrived after they'd connected
+      if (p?.state !== 'chat' || !p.myConnect) return false;
+      p.theirConnect = SIDES.includes(msg.side) ? msg.side : 'human';
       await maybeConnected(p);
       break;
     case 'leave':
       if (!p || p.state === 'connected') return false;
       if (p.state === 'chat') {
         p.state = 'ended';
+        p.out = [];
         p.msgs.push(sys(`${p.name} left.`));
       } else {
         delete S.peers[m.from];
@@ -284,12 +388,12 @@ async function sayHi(person) {
   S.peers[p.device] = p;
   changed();
   try {
-    await send(p, { t: 'hi', name: S.me.name });
+    await sendReliably(p, { t: 'hi', name: S.me.name });
   } catch (e) {
     delete S.peers[p.device];
     toast(problem(e));
-    changed();
   }
+  changed();
 }
 
 async function accept(p) {
@@ -298,7 +402,8 @@ async function accept(p) {
   p.at = Date.now();
   p.msgs.push(sys(`You’re chatting with ${p.name}. Be kind.`));
   openChat(p);
-  try { await send(p, { t: 'accept', name: S.me.name }); } catch (e) { toast(problem(e)); }
+  try { await sendReliably(p, { t: 'accept', name: S.me.name }); } catch (e) { toast(problem(e)); }
+  changed();
 }
 
 function decline(p) {
@@ -314,14 +419,19 @@ async function say(p, text) {
     toast('Links can be shared once you’re connected.');
     return false;
   }
-  try {
-    await send(p, { t: 'msg', text });
-  } catch (e) {
-    toast(problem(e));
-    return false;
-  }
-  p.msgs.push({ mine: true, text, at: Date.now() });
+  const msg = { t: 'msg', text };
+  const mine = { mine: true, text, at: Date.now() };
+  p.msgs.push(mine);
   p.at = Date.now();
+  try {
+    const sending = sendReliably(p, msg);
+    mine.id = msg.id;
+    changed();
+    await sending;
+  } catch (e) {
+    mine.failed = true;
+    toast(problem(e));
+  }
   changed();
   return true;
 }
@@ -331,7 +441,7 @@ async function pressConnect(p) {
   p.myConnect = S.game.side;
   changed();
   try {
-    await send(p, { t: 'connect', side: p.myConnect });
+    await sendReliably(p, { t: 'connect', side: p.myConnect });
   } catch (e) {
     p.myConnect = null;
     toast(problem(e));
@@ -720,6 +830,16 @@ function chatScreen(p) {
     const fresh = i >= before ? ' fresh' : '';
     lines.push(m.sys ? h('p', { class: `sys${fresh}` }, m.text) : h('p', { class: `bubble${m.mine ? ' mine' : ''}${fresh}` }, m.text));
   });
+  const last = [...p.msgs].reverse().find((m) => m.mine);
+  if (last?.id || last?.failed) {
+    const queued = (p.out || []).find((o) => o.id === last.id);
+    const label = last.ok ? 'Delivered' : last.failed ? 'Not sent' : queued?.sent ? 'Sent' : queued ? 'Sending…' : '';
+    if (label) {
+      let i = lines.length - 1;
+      while (i >= 0 && !lines[i].classList.contains('mine')) i--;
+      lines.splice(i + 1, 0, h('p', { class: `receipt${last.ok ? ' ok' : ''}${last.failed ? ' bad' : ''}` }, label));
+    }
+  }
   const bubbles = h('div', { class: 'bubbles', 'aria-live': 'polite' }, lines);
 
   let bar = null;
@@ -879,6 +999,12 @@ async function boot() {
   if (S.me) {
     S.game = await thisWeek(S.game, S.me.device);
     expireAsks();
+    // Chats stuck before messages were resent: ask again, and they'll answer.
+    for (const p of Object.values(S.peers)) {
+      if (p.state === 'chat' && p.myConnect && !p.theirConnect && !(p.out || []).some((o) => o.msg.t === 'connect')) {
+        sendReliably(p, { t: 'connect', side: p.myConnect }).catch(() => {});
+      }
+    }
     inboxLoop();
     if (localStorage.getItem('tap.radar') === 'on') startRadar();
   }

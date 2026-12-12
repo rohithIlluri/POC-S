@@ -89,7 +89,12 @@ Every `/v1` request is signed as described above, and responses are
 | `POST /v1/send` | `{ to, payload }` (≤ 12 KB, sealed) | `{}`; 60 a minute |
 | `POST /v1/inbox` | | `{ mail: [{ from, from_key, payload, at }] }`, each delivered once |
 | `POST /v1/report` | `{ about }` | `{}` |
-| `GET /healthz` | | `{ "status": "ok" }` |
+| `GET /healthz` | | `{ "status": "ok", "store": "postgres" }` (or `"memory"`) |
+
+Phones sleep and mail lasts 10 minutes, so anything that matters is
+resent with backoff (12 s, doubling up to 5 min, for a day) until the other
+phone acks it. Repeats are ignored by message id. Under your last message
+you see Sending…, Sent, or Delivered.
 
 Inside a sealed payload, phones exchange these messages:
 - `hi`
@@ -97,6 +102,9 @@ Inside a sealed payload, phones exchange these messages:
 - `decline`
 - `msg`
 - `connect` (carrying the side you had when you pressed it)
+- `connected` (the answer to a `connect` that arrives after you've
+  already connected)
+- `ack`
 - `leave`
 
 ## Run it
