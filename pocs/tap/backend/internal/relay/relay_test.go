@@ -306,3 +306,27 @@ func TestReportedPhonesDropOffTheRadar(t *testing.T) {
 		t.Fatal("Zed should be back after a day")
 	}
 }
+
+func TestResponsesAreLockedDownAndNeverCached(t *testing.T) {
+	ts := newServer(t, nil, nil)
+	for _, path := range []string{"/healthz", "/nope"} {
+		res, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		for _, h := range []string{"Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy", "Permissions-Policy"} {
+			if res.Header.Get(h) == "" {
+				t.Errorf("%s: no %s header", path, h)
+			}
+		}
+		if len(res.Header.Values("Set-Cookie")) != 0 {
+			t.Errorf("%s sets a cookie", path)
+		}
+	}
+	res, _ := http.Get(ts.URL + "/healthz")
+	res.Body.Close()
+	if res.Header.Get("Cache-Control") != "no-store" {
+		t.Errorf("API answers must never be cached, got %q", res.Header.Get("Cache-Control"))
+	}
+}
