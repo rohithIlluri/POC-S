@@ -9,16 +9,22 @@ Live: https://poc-s-dusky.vercel.app
 ## How it works for people
 
 1. **Open Tap.** Type your first name, confirm you're 18 or older. That's it.
-2. **Turn on the radar.** You see people within about 100 m who have Tap
-   open: first name and "Right here" or "Nearby". Nothing else.
-3. **Say hi.** They get a request and can Chat or decline.
-4. **Chat.** Text only, until one of you leaves. Links are blocked until
-   you're connected.
+2. **Turn on the radar.** People within about 100 m who have Tap open appear
+   as blips: closer in for "Right here", further out for "Nearby". They see
+   your first name. Nothing else.
+3. **Say hi.** Tap a blip (or the list). They get a request and can Chat or
+   decline.
+4. **Chat.** Text only, until one of you leaves. Icebreakers get it started.
+   Links are blocked until you're connected.
 5. **Connect.** If you both press Connect, they move to your People and you
-   can keep talking. It also counts in this week's **Outbreak**.
+   can keep talking. A full-screen moment shows what it did in this week's
+   **Outbreak**.
 
-Outbreak is the game in the background. Every phone is human, zombie or
-immune, and your side colours the app.
+Add it to your home screen and it opens full screen like an app. While Tap is
+open in the background, it can notify you of new hellos and messages.
+
+Outbreak is the game in the background. Every phone is human (coral),
+zombie (acid lime) or immune (cyan), and your side colours the whole app.
 - A zombie who connects with a human bites them.
 - A human with three allies becomes immune.
 - Someone immune who connects with a zombie cures them.
@@ -119,7 +125,7 @@ backend/internal/relay   the switchboard: signed requests, radar, mail, reports
 backend/internal/store   memory and Postgres stores (presence, mail, reports)
 cmd/server               Vercel entry point
 geo                      geohash and distance
-web                      the app: app.js (screens), crypto.js, game.js, geo.js
+web                      the app: app.js (screens), crypto.js, game.js, geo.js, icons, manifest
 ```
 
 ## Tests
