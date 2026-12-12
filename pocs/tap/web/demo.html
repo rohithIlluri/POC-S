@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Tap · two-phone demo</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>Tap</h1>
+    <p>Two phones, each a real client of the API. Only the radio between them is simulated. <a href="/">Open the app</a></p>
+  </header>
+
+  <main class="stage">
+    <section class="phone" id="phone-a" aria-label="Phone 1"></section>
+
+    <section class="bridge" aria-label="Between the phones">
+      <button id="tap-btn" class="primary" disabled>Tap phones</button>
+      <p class="hint" id="tap-hint">Sign in on both phones first.</p>
+
+      <details class="more">
+        <summary>Simulate</summary>
+        <label for="distance">Distance <strong id="distance-label"></strong></label>
+        <input id="distance" type="range" min="0" max="500" value="4">
+        <label for="transport">Radio</label>
+        <select id="transport">
+          <option value="ble_ultrasonic">BLE + ultrasonic</option>
+          <option value="uwb">UWB</option>
+          <option value="qr_ble">QR + BLE</option>
+        </select>
+        <button id="meetup-btn" disabled>Meetup: 5 people tap Phone 1</button>
+        <button id="props-btn" disabled>Props week</button>
+      </details>
+
+      <details class="more" id="log-box">
+        <summary>Log</summary>
+        <ol id="log" class="log" aria-live="polite"></ol>
+      </details>
+    </section>
+
+    <section class="phone" id="phone-b" aria-label="Phone 2"></section>
+  </main>
+
+  <script type="module" src="demo.js"></script>
+</body>
+</html>

@@ -10,6 +10,7 @@ CREATE TABLE tap_relays (
     from_user  text NOT NULL REFERENCES users ON DELETE CASCADE,
     nonce      text NOT NULL,
     eph_pub    text NOT NULL,
+    geohash    text NOT NULL DEFAULT '',
     created_at timestamptz NOT NULL
 );
 CREATE INDEX tap_relays_created ON tap_relays (created_at);

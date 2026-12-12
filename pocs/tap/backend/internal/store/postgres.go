@@ -285,14 +285,14 @@ func (t *pgTx) PruneHandshakes(before time.Time) {
 
 func (t *pgTx) Relay(to string) (Relay, bool) {
 	r := Relay{ToNonce: to}
-	ok := t.one(func(row pgx.Row) error { return row.Scan(&r.FromUser, &r.Nonce, &r.EphPub, &r.CreatedAt) },
-		`SELECT from_user, nonce, eph_pub, created_at FROM tap_relays WHERE to_nonce = $1`, to)
+	ok := t.one(func(row pgx.Row) error { return row.Scan(&r.FromUser, &r.Nonce, &r.EphPub, &r.Geohash, &r.CreatedAt) },
+		`SELECT from_user, nonce, eph_pub, geohash, created_at FROM tap_relays WHERE to_nonce = $1`, to)
 	return r, ok
 }
 
 func (t *pgTx) PutRelay(r Relay) {
-	t.exec(`INSERT INTO tap_relays (to_nonce, from_user, nonce, eph_pub, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
-		r.ToNonce, r.FromUser, r.Nonce, r.EphPub, r.CreatedAt)
+	t.exec(`INSERT INTO tap_relays (to_nonce, from_user, nonce, eph_pub, geohash, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
+		r.ToNonce, r.FromUser, r.Nonce, r.EphPub, r.Geohash, r.CreatedAt)
 }
 
 func (t *pgTx) Secret(name string, make func() string) string {

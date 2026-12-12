@@ -31,6 +31,7 @@ func qrTap(t *testing.T, a, b *sim.Phone, ghA, ghB string) (sim.Match, sim.Match
 		Scanned bool   `json:"scanned"`
 		Nonce   string `json:"nonce"`
 		EphPub  string `json:"eph_pub"`
+		Geohash string `json:"geohash"`
 	}
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -40,11 +41,11 @@ func qrTap(t *testing.T, a, b *sim.Phone, ghA, ghB string) (sim.Match, sim.Match
 		pollErr = a.Do("GET", "/v1/tap/relay?nonce="+url.QueryEscape(sa.Nonce), nil, &got)
 	}()
 	time.Sleep(50 * time.Millisecond)
-	if err := b.Do("POST", "/v1/tap/relay", map[string]string{"to_nonce": sa.Nonce, "nonce": sb.Nonce, "eph_pub": sb.EphPub()}, nil); err != nil {
+	if err := b.Do("POST", "/v1/tap/relay", map[string]string{"to_nonce": sa.Nonce, "nonce": sb.Nonce, "eph_pub": sb.EphPub(), "geohash": ghB}, nil); err != nil {
 		t.Fatalf("relay: %v", err)
 	}
 	wg.Wait()
-	if pollErr != nil || !got.Scanned || got.Nonce != sb.Nonce {
+	if pollErr != nil || !got.Scanned || got.Nonce != sb.Nonce || got.Geohash != ghB {
 		t.Fatalf("a's poll: %+v %v", got, pollErr)
 	}
 	m := sim.Measurement{DistanceCM: 20, Transport: protocol.TransportQRBLE}
@@ -113,6 +114,7 @@ func TestQRRelayRejects(t *testing.T) {
 	}
 	sa2, _ := a.StartTap()
 	wantCode(t, relay(a, sa.Nonce, sa2), "self_tap")
+	wantCode(t, b.Do("POST", "/v1/tap/relay", map[string]string{"to_nonce": sa.Nonce, "nonce": sb.Nonce, "eph_pub": sb.EphPub(), "geohash": "not<gh>"}, nil), "bad_relay")
 	if err := relay(b, sa.Nonce, sb); err != nil {
 		t.Fatal(err)
 	}

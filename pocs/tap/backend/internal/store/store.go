@@ -157,6 +157,7 @@ type Relay struct {
 	FromUser  string
 	Nonce     string
 	EphPub    string
+	Geohash   string // the scanner's rough location, for a showing phone that has none
 	CreatedAt time.Time
 }
 

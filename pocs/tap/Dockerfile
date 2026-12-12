@@ -4,8 +4,7 @@
 #   docker run -p 8080:8080 tapd -dev            # in-memory, demo at http://localhost:8080
 #
 # With Postgres (see deploy/README.md):
-#   docker run -p 8080:8080 -e DATABASE_URL=... -e TAP_PHONE_SALT=... \
-#     -e TAP_RECEIPT_KEY=... -e TAP_ADMIN_TOKEN=... tapd
+#   docker run -p 8080:8080 -e DATABASE_URL=... -e TAP_ADMIN_TOKEN=... tapd
 
 FROM golang:1.24-alpine AS build
 WORKDIR /src

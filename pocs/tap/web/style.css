@@ -199,3 +199,22 @@ input.text:focus { outline: none; border-color: var(--muted); }
 .big-num { font-size: 56px; font-weight: 800; letter-spacing: -0.04em; line-height: 1; margin-top: 24px; }
 .actions { display: flex; gap: 18px; margin-top: 18px; }
 pre.export { white-space: pre-wrap; font-size: 11px; color: var(--muted); }
+
+/* ---- The app: one full-screen phone ---- */
+body.app { background: var(--bg); color: var(--ink); }
+.phone.full {
+  width: 100%; max-width: 480px; height: 100vh; height: 100dvh; margin: 0 auto;
+  border: 0; border-radius: 0; box-shadow: none;
+  padding-top: env(safe-area-inset-top);
+}
+.phone.full .tabs { padding-bottom: max(14px, env(safe-area-inset-bottom)); }
+.phone a { color: var(--muted); }
+.qr-wrap { display: grid; place-items: center; margin: 24px 0 14px; }
+.qr, .cam {
+  width: min(72vw, 280px); aspect-ratio: 1; border-radius: 22px; display: block;
+  box-shadow: 0 0 0 4px var(--bg), 0 0 0 6px color-mix(in srgb, var(--side) 60%, transparent);
+}
+.qr { background: #fff; image-rendering: pixelated; }
+.cam { object-fit: cover; background: var(--surface); }
+.go.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+.top a { color: inherit; }

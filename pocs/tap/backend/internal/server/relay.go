@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/rohithIlluri/POC-S/pocs/tap/backend/internal/store"
+	"github.com/rohithIlluri/POC-S/pocs/tap/protocol"
 )
 
 // The QR channel, for phones whose browser has no short-range radio. Phone A
@@ -25,6 +26,7 @@ func (s *Server) handleRelayPost(w http.ResponseWriter, r *http.Request, userID 
 		ToNonce string `json:"to_nonce"`
 		Nonce   string `json:"nonce"`
 		EphPub  string `json:"eph_pub"`
+		Geohash string `json:"geohash"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, err)
@@ -32,6 +34,10 @@ func (s *Server) handleRelayPost(w http.ResponseWriter, r *http.Request, userID 
 	}
 	if req.ToNonce == "" || req.Nonce == "" || req.EphPub == "" || len(req.EphPub) > 128 {
 		writeErr(w, fail(400, "bad_relay", "to_nonce, nonce and eph_pub are required"))
+		return
+	}
+	if req.Geohash != "" && (len(req.Geohash) != 7 || !protocol.IsGeohash(req.Geohash)) {
+		writeErr(w, fail(400, "bad_relay", "geohash must be 7 geohash characters"))
 		return
 	}
 	err := s.st.Tx(func(tx store.Tx) error {
@@ -53,7 +59,7 @@ func (s *Server) handleRelayPost(w http.ResponseWriter, r *http.Request, userID 
 		if prev, ok := tx.Relay(req.ToNonce); ok && prev.Nonce != req.Nonce {
 			return fail(409, "code_used", "someone else already scanned that code")
 		}
-		tx.PutRelay(store.Relay{ToNonce: req.ToNonce, FromUser: userID, Nonce: req.Nonce, EphPub: req.EphPub, CreatedAt: now})
+		tx.PutRelay(store.Relay{ToNonce: req.ToNonce, FromUser: userID, Nonce: req.Nonce, EphPub: req.EphPub, Geohash: req.Geohash, CreatedAt: now})
 		return nil
 	})
 	if err != nil {
@@ -88,7 +94,7 @@ func (s *Server) handleRelayGet(w http.ResponseWriter, r *http.Request, userID s
 			writeErr(w, err)
 			return
 		case found:
-			writeJSON(w, 200, map[string]any{"scanned": true, "nonce": rel.Nonce, "eph_pub": rel.EphPub})
+			writeJSON(w, 200, map[string]any{"scanned": true, "nonce": rel.Nonce, "eph_pub": rel.EphPub, "geohash": rel.Geohash})
 			return
 		case time.Now().After(deadline):
 			writeJSON(w, 200, map[string]bool{"scanned": false})

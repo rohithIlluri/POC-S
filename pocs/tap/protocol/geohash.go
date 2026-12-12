@@ -42,7 +42,8 @@ func Geohash(lat, lon float64, precision int) string {
 	return sb.String()
 }
 
-func isGeohash(s string) bool {
+// IsGeohash reports whether s uses only geohash characters.
+func IsGeohash(s string) bool {
 	for _, r := range s {
 		if !strings.ContainsRune(geohashAlphabet, r) {
 			return false

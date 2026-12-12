@@ -83,7 +83,7 @@ func (c Claim) Validate() error {
 	if !c.Transport.Valid() {
 		return fmt.Errorf("claim: unknown transport %q", c.Transport)
 	}
-	if len(c.Geohash) != 7 || !isGeohash(c.Geohash) {
+	if len(c.Geohash) != 7 || !IsGeohash(c.Geohash) {
 		return errors.New("claim: geohash must be 7 base-32 characters")
 	}
 	return nil

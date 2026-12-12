@@ -1,25 +1,39 @@
 # Tap — MVP
 
-A social network where the only way to connect is to physically tap phones. This POC is the backend, the tap protocol and a two-phone browser demo of the MVP described in the [design doc](https://claude.ai/artifact/PUtRvRD1RmEU9RvBGcD7LF) (design tab + build plan tab).
+A social network where the only way to connect is to physically tap phones. This POC is the backend, the tap protocol, a phone web app and a two-phone browser demo of the MVP described in the [design doc](https://claude.ai/artifact/PUtRvRD1RmEU9RvBGcD7LF) (design tab + build plan tab).
 
 ## Run it
 
 ```bash
 cd pocs/tap
-go run ./backend/cmd/tapd -dev        # in-memory store, open http://localhost:8080
+go run ./backend/cmd/tapd -dev        # in-memory store: the app at http://localhost:8080, the demo at /demo.html
 ```
 
-With Postgres (data, accounts and receipts survive restarts):
+With Postgres (accounts, taps and receipts survive restarts):
 
 ```bash
-go run ./backend/cmd/tapd -gen-secrets > tap-secrets.env   # once; keep it with your DB credentials
-. ./tap-secrets.env
 DATABASE_URL='postgres://user:pass@localhost:5432/tap?sslmode=disable' go run ./backend/cmd/tapd -dev
 ```
 
-Migrations in `backend/internal/store/migrations/` apply on start. `TAP_PHONE_SALT` finds returning users by phone hash and `TAP_RECEIPT_KEY` keeps old receipts verifiable, so both must stay the same for the life of the database; `tapd` refuses to start against a database without them. On SIGTERM it finishes in-flight claims and drains the event queue before exiting.
+Migrations in `backend/internal/store/migrations/` apply on start. The receipt-signing key is created once and stored in the database, so every instance agrees on it (or set `TAP_RECEIPT_KEY` from `tapd -gen-secrets`). On SIGTERM `tapd` finishes in-flight claims and drains the event queue before exiting.
 
-The demo shows two phones side by side. Each one is a separate client with its own non-extractable WebCrypto device key, talking to the real API. Sign both in, press **Hold phones together**, then try:
+### The app
+
+`/` is Tap for one real phone. Sign-in is just a name: the browser makes a non-extractable device key, keeps it in IndexedDB, and that key is the account. No phone number, email or password is ever asked for or stored.
+
+Phones' browsers have no short-range radio, so a tap goes over a QR code. One phone shows a code (a fresh nonce and ephemeral key every 12 s); the other taps **Scan their code**, or points its camera app at it. Both then sign the same claim the native apps sign over BLE, and the server checks nonces, clocks, and that the two phones' rough locations (geohash-7, about 150 m, only if location is on) are within 1.5 km. One phone with location on is enough.
+
+### Deploy on Vercel
+
+1. **Add New → Project**, import this repo, set **Root Directory** to `pocs/tap`. Vercel detects Go (`go.mod` + `cmd/server/main.go`). Deploy.
+2. **Storage → Create → Neon (Postgres)**, free plan, connect it to the project. That sets `DATABASE_URL`; redeploy once.
+3. Optional: set `TAP_ADMIN_TOKEN` to open `/admin.html`.
+
+Without a database the app still runs, in memory, and says that accounts reset. `cmd/server` is the Vercel entry point; it is the same server as `tapd`.
+
+### The two-phone demo
+
+`/demo.html` shows two phones side by side. Each one is a separate client with its own non-extractable WebCrypto device key, talking to the real API. Sign both in, press **Tap phones**, then try:
 
 - dragging the distance to 400 cm (a relay attack) — both sides are refused with `too_far`;
 - **Simulate a meetup** — five simulated attendees tap Phone 1, an event forms, and its recap card appears under Events;
@@ -73,9 +87,11 @@ Retries are idempotent on the nonce pair, so a dropped response never makes a se
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /v1/auth/otp/start`, `POST /v1/auth/otp/verify` | Phone sign-in (dev mode returns the code) |
-| `POST /v1/devices` | Register a device key + attestation |
+| `POST /v1/accounts` | Sign up with a name and a device key; returns a session token |
+| `POST /v1/devices` | Add another device key + attestation |
+| `GET /v1/status` | Whether this server keeps data across restarts |
 | `POST /v1/tap/nonce` | 20 s single-use nonce |
+| `POST /v1/tap/relay`, `GET /v1/tap/relay` | QR taps: the scanning phone posts its nonce and key; the showing phone long-polls for them |
 | `POST /v1/tap/claim` | Signed claim; waits for the partner, returns `matched` + receipt or `expired` |
 | `GET /v1/receipt-key` | Public key that signs receipts |
 | `GET /v1/people` | Connections grouped by event or month met |
@@ -129,14 +145,14 @@ Product and safety rules:
 | Claim matching, receipts, replay/relay/clock/location checks, rate limits | Real | Same code |
 | Device keys and signatures | Real (P-256, raw r‖s) | Secure Enclave / StrongBox keys |
 | Attestation | `dev:` tokens accepted | App Attest, Key Attestation + Play Integrity |
-| SMS OTP | Code returned in dev mode | A verification provider |
 | Storage | Postgres (SERIALIZABLE + retry) or in-memory, behind `store.Tx` | Cloud SQL Postgres, Spanner adapter later |
-| Receipt key | `TAP_RECEIPT_KEY` env (generated in-memory mode) | Cloud KMS |
+| Accounts | A name + the device key; no phone or email | Same |
+| Receipt key | Created once in the database, or `TAP_RECEIPT_KEY` | Cloud KMS |
 | Event queue | In-process worker, drained on SIGTERM | Pub/Sub with at-least-once delivery |
 | Metrics | Computed from Postgres rows on request (pilot scale) | BigQuery + Looker Studio |
-| Instances | One (`--max-instances=1`): sign-in codes are in-process | Move OTP state into the database, then scale out |
-| OTP abuse limits | Per phone: 5 codes/h, 30 s apart, 5 wrong guesses/h across codes | Plus per-IP limits at the gateway |
-| Short-range radio | Simulated (demo slider, `sim` package) | BLE + ultrasonic, UWB in the native apps |
+| Instances | Any number: relays, claims and secrets live in the database; a tap is played before its claim returns | Same |
+| Sign-up abuse | Per-device rate limits on taps | Per-IP limits at the gateway, real attestation |
+| Short-range radio | QR codes in the web app; simulated in the demo and `sim` package | BLE + ultrasonic, UWB in the native apps |
 | Outbreak | Real: weekly rounds, per-cell patient zero, bites/immunity/cures, sit-out, played by the event worker | Push notification when you're bitten or cured |
 | Props (tbh-style polls) | Real: curated prompts, real votes only, unlock at 5, removal/block/deletion honoured | Instagram Sharing to Stories + Snapchat Creative Kit in the apps |
 
@@ -144,9 +160,10 @@ Product and safety rules:
 
 ```
 protocol/   claim + receipt encoding, signatures, session keys, geohash, vectors
-backend/    cmd/tapd (API + demo), cmd/tapsim (scenarios), internal/server, internal/store (memory, postgres, migrations)
+backend/    app (shared startup), cmd/tapd (API + web), cmd/tapsim (scenarios), internal/server, internal/store (memory, postgres, migrations)
 sim/        virtual phones used by tests, tapsim and CI
-web/        browser demo + protocol.js (checked against the Go vectors)
+cmd/server/ the Vercel entry point
+web/        app (index.html, app.js), demo (demo.html, demo.js), shared phone UI (phone.js), protocol.js (checked against the Go vectors)
 ```
 
 ## Tests

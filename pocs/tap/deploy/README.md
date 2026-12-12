@@ -8,9 +8,7 @@ A staging deploy of the pilot stack: the `tapd` container on Cloud Run, Postgres
 
 | Constraint | Why | What to do |
 | --- | --- | --- |
-| **No SMS provider.** | Sign-in codes are only returned in `-dev` mode. A public deploy without `-dev` can't sign anyone in; a public deploy *with* `-dev` lets anyone sign up as any phone number. | Deploy staging with `-dev` and keep it **private** (below). Wire an SMS provider before any public pilot. |
-| **Exactly one instance.** | Sign-in code state is held in the server's memory, so a code requested on one instance can't be verified on another. Waiting claims and the event queue are also per-instance (claims check the database too, so they survive a rolling deploy; sign-in does not). | `--min-instances=1 --max-instances=1`. Moving sign-in state into the database removes this limit. |
-| **CPU always on.** | The event worker and the handshake janitor are background goroutines; with request-only CPU they stall between requests. | `--no-cpu-throttling`. |
+| **CPU always on.** | The handshake janitor is a background goroutine; with request-only CPU it stalls between requests. (Taps are played before the claim returns, so nothing else depends on it.) | `--no-cpu-throttling`. |
 | **Dev attestation.** | Device keys are accepted with `dev:` tokens. | Fine for staging; real App Attest / Play Integrity verification is needed before a public pilot. |
 
 ## 0. Variables
@@ -51,20 +49,16 @@ postgres://tap:PASSWORD@/tap?host=/cloudsql/PROJECT:REGION:tap-pg
 
 ## 3. Secrets
 
-`tapd` refuses to start against a database without `TAP_PHONE_SALT` and `TAP_RECEIPT_KEY`. **They must never change for the life of the database**: the salt finds returning users by phone, the key keeps old receipts verifiable. Back them up.
+The receipt-signing key is created once and kept in the database (`server_secrets`), so there is nothing to generate. To hold it outside the database instead, set `TAP_RECEIPT_KEY` from `tapd -gen-secrets`; it must then never change for the life of the database.
 
 ```bash
-go run ./backend/cmd/tapd -gen-secrets > /tmp/tap-secrets.env && . /tmp/tap-secrets.env   # from pocs/tap
 mk() { printf %s "$2" | gcloud secrets create "$1" --data-file=-; }
-mk tap-phone-salt   "$TAP_PHONE_SALT"
-mk tap-receipt-key  "$TAP_RECEIPT_KEY"
 mk tap-admin-token  "$(openssl rand -hex 16)"
 mk tap-database-url "postgres://$DBUSER:$DBPASS@/$DB?host=/cloudsql/$PROJECT:$REGION:$SQL"
-shred -u /tmp/tap-secrets.env
 
 # let the service's account read them and connect to Cloud SQL
 SA=$(gcloud iam service-accounts list --filter="displayName:Compute Engine default" --format='value(email)')
-for s in tap-phone-salt tap-receipt-key tap-admin-token tap-database-url; do
+for s in tap-admin-token tap-database-url; do
   gcloud secrets add-iam-policy-binding $s --member=serviceAccount:$SA --role=roles/secretmanager.secretAccessor
 done
 gcloud projects add-iam-policy-binding $PROJECT --member=serviceAccount:$SA --role=roles/cloudsql.client
@@ -74,18 +68,17 @@ gcloud projects add-iam-policy-binding $PROJECT --member=serviceAccount:$SA --ro
 
 ```bash
 gcloud run deploy $SVC --image=$IMAGE --region=$REGION --port=8080 \
-  --args=-dev \
   --no-allow-unauthenticated \
-  --min-instances=1 --max-instances=1 --no-cpu-throttling --timeout=30 \
+  --min-instances=1 --no-cpu-throttling --timeout=30 \
   --add-cloudsql-instances=$PROJECT:$REGION:$SQL \
-  --set-secrets=DATABASE_URL=tap-database-url:latest,TAP_PHONE_SALT=tap-phone-salt:latest,TAP_RECEIPT_KEY=tap-receipt-key:latest,TAP_ADMIN_TOKEN=tap-admin-token:latest
+  --set-secrets=DATABASE_URL=tap-database-url:latest,TAP_ADMIN_TOKEN=tap-admin-token:latest
 ```
 
-`--no-allow-unauthenticated` keeps `-dev` sign-in codes away from the internet. Reach the service through an authenticated proxy:
+`--no-allow-unauthenticated` keeps staging private while attestation is still `dev:`. Reach the service through an authenticated proxy:
 
 ```bash
 gcloud run services proxy $SVC --region=$REGION --port=8080 &     # http://localhost:8080
-open http://localhost:8080                                         # the two-phone demo
+open http://localhost:8080                                         # the app (/demo.html: two-phone demo)
 open http://localhost:8080/admin.html                              # token: gcloud secrets versions access latest --secret=tap-admin-token
 ```
 
