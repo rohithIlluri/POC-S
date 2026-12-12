@@ -1,16 +1,8 @@
--- State that must be shared by every instance once tapd runs on more than
--- one (serverless hosting): sign-in codes, QR tap relays, server secrets.
+-- Sign-in is a name and the phone's device key: Tap keeps no phone numbers.
+ALTER TABLE users DROP COLUMN phone_hash;
 
--- Keyed by the salted phone hash; holds a hash of the code, never the code.
-CREATE TABLE otps (
-    phone_hash   text PRIMARY KEY,
-    code_hash    text NOT NULL,
-    expires      timestamptz NOT NULL,
-    attempts     integer NOT NULL,
-    window_start timestamptz NOT NULL,
-    starts       integer NOT NULL,
-    last_start   timestamptz NOT NULL
-);
+-- State every instance must share once tapd runs on more than one
+-- (serverless hosting): QR tap relays and server secrets.
 
 -- The scanning phone's half of a QR tap, for the phone that showed the code.
 CREATE TABLE tap_relays (
@@ -22,8 +14,8 @@ CREATE TABLE tap_relays (
 );
 CREATE INDEX tap_relays_created ON tap_relays (created_at);
 
--- Phone salt and receipt key, created once on first start when they are
--- not provided in the environment.
+-- The receipt key, created once on first start when it is not provided in
+-- the environment.
 CREATE TABLE server_secrets (
     name  text PRIMARY KEY,
     value text NOT NULL

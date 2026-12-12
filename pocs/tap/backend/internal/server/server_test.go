@@ -33,7 +33,6 @@ func newServer(t *testing.T, mutate func(*server.Config)) *httptest.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.DevOTP = true
 	cfg.ClaimWait = 1500 * time.Millisecond
 	cfg.Logf = nil
 	if mutate != nil {
@@ -54,7 +53,7 @@ var servers sync.Map // test server URL → *server.Server, for Flush
 func onboard(t *testing.T, ts *httptest.Server, name string) *sim.Phone {
 	t.Helper()
 	p := sim.NewPhone(ts.URL, name)
-	if err := p.Onboard(fmt.Sprintf("+1314555%04d", phoneSeq.Add(1))); err != nil {
+	if err := p.Onboard(); err != nil {
 		t.Fatalf("onboard %s: %v", name, err)
 	}
 	return p
@@ -463,32 +462,47 @@ func TestDeleteAccountRemovesEverything(t *testing.T) {
 	wantCode(t, err, "unauthenticated")
 }
 
-func TestOTPLocksAfterWrongCodes(t *testing.T) {
+func TestCreateAccountValidates(t *testing.T) {
 	ts := newServer(t, nil)
 	p := sim.NewPhone(ts.URL, "X")
-	if err := p.Do("POST", "/v1/auth/otp/start", map[string]string{"phone": "+13145559999"}, nil); err != nil {
-		t.Fatal(err)
+	key, _ := protocol.GenerateDeviceKey()
+	pub, _ := protocol.EncodePublicKey(&key.PublicKey)
+	for _, c := range []struct {
+		body map[string]string
+		code string
+	}{
+		{map[string]string{"display_name": "  ", "public_key": pub, "attestation": "dev:x"}, "bad_name"},
+		{map[string]string{"display_name": strings.Repeat("é", 41), "public_key": pub, "attestation": "dev:x"}, "bad_name"},
+		{map[string]string{"display_name": "Ada", "public_key": "nope", "attestation": "dev:x"}, "bad_key"},
+		{map[string]string{"display_name": "Ada", "public_key": pub, "attestation": "forged"}, "attestation_failed"},
+		{map[string]string{"display_name": "Ada", "public_key": pub, "attestation": "dev:x", "platform": "toaster"}, "bad_platform"},
+	} {
+		wantCode(t, p.Do("POST", "/v1/accounts", c.body, nil), c.code)
 	}
-	var err error
-	for range 6 {
-		err = p.Do("POST", "/v1/auth/otp/verify", map[string]string{"phone": "+13145559999", "code": "nope", "display_name": "X"}, nil)
+	var ok struct {
+		Token    string `json:"token"`
+		DeviceID string `json:"device_id"`
 	}
-	wantCode(t, err, "otp_locked")
-	err = p.Do("POST", "/v1/auth/otp/start", map[string]string{"phone": "555"}, nil)
-	wantCode(t, err, "bad_phone")
+	if err := p.Do("POST", "/v1/accounts", map[string]string{"display_name": strings.Repeat("é", 40), "public_key": pub, "attestation": "dev:x"}, &ok); err != nil || ok.Token == "" || ok.DeviceID == "" {
+		t.Fatalf("40 characters is fine: %+v %v", ok, err)
+	}
+	// The response and the export hold no phone number or email: there is none.
+	p.Token = ok.Token
+	if body := rawGet(t, p, "/v1/me/export"); strings.Contains(body, "phone") || strings.Contains(body, "email") {
+		t.Fatalf("export mentions contact details: %s", body)
+	}
 }
 
 // TestSurvivesRestart stands up a second server over the same store with
-// the same secrets — what a redeploy does — and checks a returning user
-// finds their account, their connections and a verifiable receipt.
+// the same receipt key — what a redeploy does — and checks the phone is
+// still signed in, keeps its connections and a verifiable receipt.
 func TestSurvivesRestart(t *testing.T) {
 	st := storetest.New(t)
 	cfg, err := server.DefaultConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &clock{}
-	cfg.DevOTP, cfg.Logf, cfg.Now = true, nil, c.Now
+	cfg.Logf = nil
 	boot := func() *httptest.Server {
 		srv, err := server.New(cfg, st)
 		if err != nil {
@@ -500,25 +514,19 @@ func TestSurvivesRestart(t *testing.T) {
 	}
 	first := boot()
 	alice, bob := sim.NewPhone(first.URL, "Alice"), sim.NewPhone(first.URL, "Bob")
-	if err := alice.Onboard("+13145550001"); err != nil {
+	if err := alice.Onboard(); err != nil {
 		t.Fatal(err)
 	}
-	if err := bob.Onboard("+13145550002"); err != nil {
+	if err := bob.Onboard(); err != nil {
 		t.Fatal(err)
 	}
 	ra, _ := tap(t, alice, bob)
 	m := mustMatch(t, ra)
 	first.Close()
-	c.Advance(31 * time.Second) // sign-in limits live in the store and survive the restart
 
 	second := boot()
-	again := sim.NewPhone(second.URL, "ignored for returning users")
-	if err := again.Onboard("+13145550001"); err != nil {
-		t.Fatal(err)
-	}
-	if again.UserID != alice.UserID {
-		t.Fatalf("returning user got a new account: %s vs %s", again.UserID, alice.UserID)
-	}
+	again := alice
+	again.Base = second.URL
 	if p := people(t, again); p.Total != 1 || p.Groups[0].People[0].Name != "Bob" {
 		t.Fatalf("connections lost across restart: %+v", p)
 	}
@@ -876,62 +884,6 @@ func TestPropsHiddenFromRecipientsBelowThreshold(t *testing.T) {
 	}
 }
 
-func TestOTPCannotBeFarmed(t *testing.T) {
-	clk := &clock{}
-	ts := newServer(t, func(c *server.Config) { c.Now = clk.Now })
-	p := sim.NewPhone(ts.URL, "X")
-	const phone = "+13145558888"
-	start := func() error { return p.Do("POST", "/v1/auth/otp/start", map[string]string{"phone": phone}, nil) }
-	verify := func(code, name string) error {
-		return p.Do("POST", "/v1/auth/otp/verify", map[string]string{"phone": phone, "code": code, "display_name": name}, nil)
-	}
-	if err := start(); err != nil {
-		t.Fatal(err)
-	}
-	wantCode(t, start(), "otp_cooldown")
-	for range 3 {
-		wantCode(t, verify("000000x", "X"), "otp_wrong")
-	}
-	clk.Advance(31 * time.Second)
-	if err := start(); err != nil { // a new code...
-		t.Fatal(err)
-	}
-	for range 2 { // ...but the wrong guesses carried over: 5 in total
-		wantCode(t, verify("000000x", "X"), "otp_wrong")
-	}
-	wantCode(t, verify("000000x", "X"), "otp_locked")
-	clk.Advance(31 * time.Second)
-	wantCode(t, start(), "otp_locked")
-	clk.Advance(time.Hour) // the window ends
-	if err := start(); err != nil {
-		t.Fatalf("after the window: %v", err)
-	}
-	for range 4 {
-		clk.Advance(31 * time.Second)
-		if err := start(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	clk.Advance(31 * time.Second)
-	wantCode(t, start(), "otp_limit")
-}
-
-func TestBadNameDoesNotConsumeCode(t *testing.T) {
-	ts := newServer(t, nil)
-	p := sim.NewPhone(ts.URL, "X")
-	var start struct {
-		DevCode string `json:"dev_code"`
-	}
-	if err := p.Do("POST", "/v1/auth/otp/start", map[string]string{"phone": "+13145557777"}, &start); err != nil {
-		t.Fatal(err)
-	}
-	err := p.Do("POST", "/v1/auth/otp/verify", map[string]string{"phone": "+13145557777", "code": start.DevCode, "display_name": " "}, nil)
-	wantCode(t, err, "bad_name")
-	if err := p.Do("POST", "/v1/auth/otp/verify", map[string]string{"phone": "+13145557777", "code": start.DevCode, "display_name": "Xu"}, nil); err != nil {
-		t.Fatalf("code was consumed by the rejected attempt: %v", err)
-	}
-}
-
 type statsResp struct {
 	Attempts    int     `json:"attempts"`
 	Matched     int     `json:"matched"`
@@ -966,7 +918,7 @@ func TestPilotStats(t *testing.T) {
 	phone := func(name, platform string) *sim.Phone {
 		p := sim.NewPhone(ts.URL, name)
 		p.Platform = platform
-		if err := p.Onboard(fmt.Sprintf("+1314556%04d", phoneSeq.Add(1))); err != nil {
+		if err := p.Onboard(); err != nil {
 			t.Fatal(err)
 		}
 		return p
@@ -1025,7 +977,7 @@ func TestMatchAcrossInstances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.DevOTP, cfg.Logf = true, nil
+	cfg.Logf = nil
 	cfg.ClaimWait = 8 * time.Second
 	cfg.ClaimPoll = 50 * time.Millisecond
 	boot := func() *httptest.Server {

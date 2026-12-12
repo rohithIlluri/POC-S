@@ -18,24 +18,11 @@ type Scenario struct {
 	Run  func(base string) (detail string, err error)
 }
 
-var phoneBase, _ = rand.Int(rand.Reader, big.NewInt(9_000_000))
-var phoneMu sync.Mutex
-var phoneN int64
-
-// nextPhone returns a fresh E.164 number so repeated runs against one
-// server never collide.
-func nextPhone() string {
-	phoneMu.Lock()
-	defer phoneMu.Unlock()
-	phoneN++
-	return fmt.Sprintf("+1%010d", 2_000_000_000+phoneBase.Int64()*100+phoneN)
-}
-
 func onboardAll(base string, names ...string) ([]*Phone, error) {
 	var out []*Phone
 	for _, n := range names {
 		p := NewPhone(base, n)
-		if err := p.Onboard(nextPhone()); err != nil {
+		if err := p.Onboard(); err != nil {
 			return nil, fmt.Errorf("onboard %s: %w", n, err)
 		}
 		out = append(out, p)
@@ -275,7 +262,7 @@ func burst(base string, pairs int) (string, error) {
 	var phones []*Phone
 	for i := range pairs * 2 {
 		p := NewPhone(base, fmt.Sprintf("Attendee%d", i))
-		if err := p.Onboard(nextPhone()); err != nil {
+		if err := p.Onboard(); err != nil {
 			return "", err
 		}
 		phones = append(phones, p)

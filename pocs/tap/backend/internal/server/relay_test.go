@@ -2,11 +2,9 @@ package server_test
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -148,68 +146,15 @@ func TestRelayPollTimesOut(t *testing.T) {
 	}
 }
 
-func TestTwilioSender(t *testing.T) {
-	var got url.Values
-	var auth string
-	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		got, _ = url.ParseQuery(string(body))
-		u, p, _ := r.BasicAuth()
-		auth = u + ":" + p
-		if !strings.HasSuffix(r.URL.Path, "/Accounts/AC123/Messages.json") {
-			w.WriteHeader(404)
-			return
-		}
-		w.WriteHeader(201)
-	}))
-	defer fake.Close()
-	ts := newServer(t, func(cfg *server.Config) {
-		cfg.DevOTP = false
-		cfg.SMS = server.Twilio{AccountSID: "AC123", AuthToken: "tok", From: "+15550001111", BaseURL: fake.URL}
-	})
-	var resp map[string]any
-	p := sim.NewPhone(ts.URL, "Ada")
-	if err := p.Do("POST", "/v1/auth/otp/start", map[string]string{"phone": "+13145559999"}, &resp); err != nil {
-		t.Fatal(err)
-	}
-	if _, leaked := resp["dev_code"]; leaked {
-		t.Fatal("the code must not be in the response when SMS is on")
-	}
-	if got.Get("To") != "+13145559999" || got.Get("From") != "+15550001111" || !strings.Contains(got.Get("Body"), "Tap code") || auth != "AC123:tok" {
-		t.Fatalf("twilio got %v auth %q", got, auth)
-	}
-	var status map[string]bool
-	if err := p.Do("GET", "/v1/status", nil, &status); err != nil || status["preview_signin"] || !status["sms"] {
-		t.Fatalf("status %v %v", status, err)
-	}
-}
-
-func TestTwilioFromEnv(t *testing.T) {
-	env := map[string]string{}
-	get := func(k string) string { return env[k] }
-	if s, err := server.TwilioFromEnv(get); s != nil || err != nil {
-		t.Fatal("no settings should mean no sender")
-	}
-	env["TWILIO_ACCOUNT_SID"] = "AC1"
-	if _, err := server.TwilioFromEnv(get); err == nil {
-		t.Fatal("partial settings should be an error")
-	}
-	env["TWILIO_AUTH_TOKEN"], env["TWILIO_FROM"] = "t", "MG1"
-	if s, err := server.TwilioFromEnv(get); s == nil || err != nil {
-		t.Fatal(err)
-	}
-}
-
-// Two instances sharing one store, as on serverless hosting: a code issued
-// by one verifies on the other, and a QR relay posted on one is picked up on
-// the other.
-func TestSignInAndRelayAcrossInstances(t *testing.T) {
+// Two instances sharing one store, as on serverless hosting: an account and
+// a QR relay made on one are seen on the other.
+func TestAccountAndRelayAcrossInstances(t *testing.T) {
 	st := storetest.New(t)
 	cfg, err := server.DefaultConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.DevOTP, cfg.Logf = true, nil
+	cfg.Logf = nil
 	boot := func() *httptest.Server {
 		srv, err := server.New(cfg, st)
 		if err != nil {
@@ -220,23 +165,17 @@ func TestSignInAndRelayAcrossInstances(t *testing.T) {
 		return ts
 	}
 	one, two := boot(), boot()
-	var start struct {
-		Code string `json:"dev_code"`
-	}
-	p := sim.NewPhone(one.URL, "Ada")
-	if err := p.Do("POST", "/v1/auth/otp/start", map[string]string{"phone": "+13145550777"}, &start); err != nil {
-		t.Fatal(err)
-	}
+	// An account made on one instance works on the other.
+	p := onboard(t, one, "Ada")
 	p.Base = two.URL
-	var verify struct {
-		Token string `json:"token"`
+	var me struct {
+		User struct {
+			DisplayName string `json:"display_name"`
+		} `json:"user"`
 	}
-	if err := p.Do("POST", "/v1/auth/otp/verify", map[string]string{"phone": "+13145550777", "code": start.Code, "display_name": "Ada"}, &verify); err != nil || verify.Token == "" {
-		t.Fatalf("code from instance 1 should verify on instance 2: %v", err)
+	if err := p.Do("GET", "/v1/me", nil, &me); err != nil || me.User.DisplayName != "Ada" {
+		t.Fatalf("account from instance 1 on instance 2: %+v %v", me, err)
 	}
-	// The spent code can't be reused on either instance.
-	p.Base = one.URL
-	wantCode(t, p.Do("POST", "/v1/auth/otp/verify", map[string]string{"phone": "+13145550777", "code": start.Code}, nil), "otp_expired")
 
 	a, b := onboard(t, one, "A"), onboard(t, one, "B")
 	b.Base = two.URL

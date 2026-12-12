@@ -188,11 +188,11 @@ func (t *pgTx) jsonArg(v any) []byte {
 
 // ---- users, sessions, devices ----
 
-const userCols = `id, display_name, photo_url, phone_hash, created_at, frozen, game_opt_out`
+const userCols = `id, display_name, photo_url, created_at, frozen, game_opt_out`
 
 func scanUser(u *User) func(pgx.Row) error {
 	return func(r pgx.Row) error {
-		return r.Scan(&u.ID, &u.DisplayName, &u.PhotoURL, &u.PhoneHash, &u.CreatedAt, &u.Frozen, &u.GameOptOut)
+		return r.Scan(&u.ID, &u.DisplayName, &u.PhotoURL, &u.CreatedAt, &u.Frozen, &u.GameOptOut)
 	}
 }
 
@@ -202,16 +202,10 @@ func (t *pgTx) User(id string) (User, bool) {
 	return u, ok
 }
 
-func (t *pgTx) UserByPhone(h string) (User, bool) {
-	var u User
-	ok := t.one(scanUser(&u), `SELECT `+userCols+` FROM users WHERE phone_hash = $1`, h)
-	return u, ok
-}
-
 func (t *pgTx) PutUser(u User) {
-	t.exec(`INSERT INTO users (`+userCols+`) VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (id) DO UPDATE SET display_name = $2, photo_url = $3, phone_hash = $4, frozen = $6, game_opt_out = $7`,
-		u.ID, u.DisplayName, u.PhotoURL, u.PhoneHash, u.CreatedAt, u.Frozen, u.GameOptOut)
+	t.exec(`INSERT INTO users (`+userCols+`) VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (id) DO UPDATE SET display_name = $2, photo_url = $3, frozen = $5, game_opt_out = $6`,
+		u.ID, u.DisplayName, u.PhotoURL, u.CreatedAt, u.Frozen, u.GameOptOut)
 }
 
 func (t *pgTx) DeleteUser(id string) {
@@ -287,26 +281,6 @@ func (t *pgTx) PruneHandshakes(before time.Time) {
 	t.exec(`DELETE FROM nonces WHERE issued_at < $1`, before)
 	t.exec(`DELETE FROM pending_claims WHERE received_at < $1`, before)
 	t.exec(`DELETE FROM tap_relays WHERE created_at < $1`, before)
-}
-
-func (t *pgTx) OTP(h string) (OTP, bool) {
-	o := OTP{PhoneHash: h}
-	ok := t.one(func(r pgx.Row) error {
-		return r.Scan(&o.CodeHash, &o.Expires, &o.Attempts, &o.Window, &o.Starts, &o.LastStart)
-	}, `SELECT code_hash, expires, attempts, window_start, starts, last_start FROM otps WHERE phone_hash = $1`, h)
-	return o, ok
-}
-
-func (t *pgTx) PutOTP(o OTP) {
-	t.exec(`INSERT INTO otps (phone_hash, code_hash, expires, attempts, window_start, starts, last_start) VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (phone_hash) DO UPDATE SET code_hash = $2, expires = $3, attempts = $4, window_start = $5, starts = $6, last_start = $7`,
-		o.PhoneHash, o.CodeHash, o.Expires, o.Attempts, o.Window, o.Starts, o.LastStart)
-}
-
-func (t *pgTx) DeleteOTP(h string) { t.exec(`DELETE FROM otps WHERE phone_hash = $1`, h) }
-
-func (t *pgTx) PruneOTPs(windowBefore time.Time) {
-	t.exec(`DELETE FROM otps WHERE window_start < $1`, windowBefore)
 }
 
 func (t *pgTx) Relay(to string) (Relay, bool) {

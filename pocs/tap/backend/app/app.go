@@ -26,13 +26,9 @@ import (
 )
 
 type Options struct {
-	Addr string
-	// DevOTP returns sign-in codes in the response. Preview turns it on
-	// whenever no SMS provider is configured, so a fresh deployment works
-	// before Twilio is set up; the app says so on its sign-in screen.
-	DevOTP  bool
-	Preview bool
-	DBURL   string
+	Addr  string
+	Dev   bool // print a generated admin token when TAP_ADMIN_TOKEN is unset
+	DBURL string
 }
 
 func Run(o Options) error {
@@ -41,12 +37,8 @@ func Run(o Options) error {
 		return err
 	}
 	cfg.Static = web.FS
-	if cfg.SMS, err = server.TwilioFromEnv(os.Getenv); err != nil {
-		return err
-	}
-	cfg.DevOTP = o.DevOTP || (o.Preview && cfg.SMS == nil)
 	cfg.AdminToken = os.Getenv("TAP_ADMIN_TOKEN")
-	if cfg.AdminToken == "" && o.DevOTP {
+	if cfg.AdminToken == "" && o.Dev {
 		b := make([]byte, 12)
 		_, _ = rand.Read(b)
 		cfg.AdminToken = hex.EncodeToString(b)
@@ -63,9 +55,9 @@ func Run(o Options) error {
 		}
 		defer pg.Close()
 		st = pg
-		// A persistent store needs stable secrets: the salt finds returning
-		// users by phone, the key keeps old receipts verifiable.
-		if cfg.PhoneSalt, cfg.ReceiptKey, err = loadSecrets(st); err != nil {
+		// A persistent store needs a stable receipt key, so receipts issued
+		// before a redeploy still verify.
+		if cfg.ReceiptKey, err = loadReceiptKey(st); err != nil {
 			return err
 		}
 		cfg.Persistent = true
@@ -77,14 +69,6 @@ func Run(o Options) error {
 	srv, err := server.New(cfg, st)
 	if err != nil {
 		return err
-	}
-	switch {
-	case cfg.SMS != nil:
-		log.Print("sign-in: SMS via Twilio")
-	case cfg.DevOTP:
-		log.Print("sign-in: preview (codes are shown in the app, not sent by SMS)")
-	default:
-		log.Print("warning: no SMS provider is configured; nobody can sign in (set TWILIO_* or run with -dev)")
 	}
 	log.Printf("tapd listening on %s", o.Addr)
 	hs := &http.Server{Addr: o.Addr, Handler: srv, ReadHeaderTimeout: 5 * time.Second}
@@ -116,80 +100,60 @@ func Run(o Options) error {
 	return nil
 }
 
-// GenSecrets prints a fresh TAP_PHONE_SALT and TAP_RECEIPT_KEY as exports.
+// GenSecrets prints a fresh TAP_RECEIPT_KEY as a shell export.
 func GenSecrets() error {
-	salt, key, err := newSecrets()
+	key, err := newReceiptKey()
 	if err != nil {
 		return err
 	}
-	fmt.Printf("export TAP_PHONE_SALT=%s\nexport TAP_RECEIPT_KEY=%s\n", salt, key)
+	fmt.Printf("export TAP_RECEIPT_KEY=%s\n", key)
 	return nil
 }
 
-func newSecrets() (saltHex, keyB64 string, err error) {
-	salt := make([]byte, 32)
-	if _, err := rand.Read(salt); err != nil {
-		return "", "", err
-	}
+func newReceiptKey() (string, error) {
 	key, err := protocol.GenerateDeviceKey()
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	return hex.EncodeToString(salt), protocol.B64.EncodeToString(der), nil
+	return protocol.B64.EncodeToString(der), nil
 }
 
-// loadSecrets takes the salt and receipt key from the environment when set
-// (the stronger option: a secret manager or KMS can hold them). Otherwise
-// the first instance to start creates them in the database and every later
-// instance reads the same values, so a deployment needs no setup.
-func loadSecrets(st store.Store) ([]byte, *ecdsa.PrivateKey, error) {
-	saltHex, keyB64 := os.Getenv("TAP_PHONE_SALT"), os.Getenv("TAP_RECEIPT_KEY")
-	if (saltHex == "") != (keyB64 == "") {
-		return nil, nil, errors.New("set both TAP_PHONE_SALT and TAP_RECEIPT_KEY, or neither")
-	}
-	if saltHex == "" {
-		fresh := func() (string, string) {
-			s, k, err := newSecrets()
-			if err != nil {
-				panic(err) // crypto/rand failing is unrecoverable
-			}
-			return s, k
+// loadReceiptKey takes the receipt key from TAP_RECEIPT_KEY when set (the
+// stronger option: a secret manager or KMS can hold it). Otherwise the first
+// instance to start creates it in the database and every later instance
+// reads the same value, so a deployment needs no setup.
+func loadReceiptKey(st store.Store) (*ecdsa.PrivateKey, error) {
+	keyB64 := os.Getenv("TAP_RECEIPT_KEY")
+	if keyB64 == "" {
+		fresh, err := newReceiptKey()
+		if err != nil {
+			return nil, err
 		}
-		s, k := fresh()
 		if err := st.Tx(func(tx store.Tx) error {
-			saltHex = tx.Secret("phone_salt", func() string { return s })
-			keyB64 = tx.Secret("receipt_key", func() string { return k })
+			keyB64 = tx.Secret("receipt_key", func() string { return fresh })
 			return nil
 		}); err != nil {
-			return nil, nil, fmt.Errorf("server secrets: %w", err)
+			return nil, fmt.Errorf("receipt key: %w", err)
 		}
-		log.Print("secrets: phone salt and receipt key from the database")
-	}
-	return parseSecrets(saltHex, keyB64)
-}
-
-func parseSecrets(saltHex, keyB64 string) ([]byte, *ecdsa.PrivateKey, error) {
-	salt, err := hex.DecodeString(saltHex)
-	if err != nil || len(salt) < 16 {
-		return nil, nil, errors.New("TAP_PHONE_SALT must be at least 16 bytes of hex")
+		log.Print("receipt key: from the database")
 	}
 	der, err := protocol.B64.DecodeString(keyB64)
 	if err != nil {
-		return nil, nil, fmt.Errorf("TAP_RECEIPT_KEY: %w", err)
+		return nil, fmt.Errorf("TAP_RECEIPT_KEY: %w", err)
 	}
 	parsed, err := x509.ParsePKCS8PrivateKey(der)
 	if err != nil {
-		return nil, nil, fmt.Errorf("TAP_RECEIPT_KEY: %w", err)
+		return nil, fmt.Errorf("TAP_RECEIPT_KEY: %w", err)
 	}
 	key, ok := parsed.(*ecdsa.PrivateKey)
 	if !ok {
-		return nil, nil, errors.New("TAP_RECEIPT_KEY must be a P-256 ECDSA key")
+		return nil, errors.New("TAP_RECEIPT_KEY must be a P-256 ECDSA key")
 	}
-	return salt, key, nil
+	return key, nil
 }
 
 // EnvOr returns the environment variable key, or def when it is unset.

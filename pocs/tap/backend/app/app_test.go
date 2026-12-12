@@ -1,43 +1,39 @@
 package app
 
 import (
-	"bytes"
 	"testing"
 
 	"github.com/rohithIlluri/POC-S/pocs/tap/backend/internal/store/storetest"
 )
 
-// Every instance sharing a database must end up with the same secrets.
-func TestSecretsCreatedOnceInTheStore(t *testing.T) {
-	t.Setenv("TAP_PHONE_SALT", "")
+// Every instance sharing a database must end up with the same receipt key.
+func TestReceiptKeyCreatedOnceInTheStore(t *testing.T) {
 	t.Setenv("TAP_RECEIPT_KEY", "")
 	st := storetest.New(t)
-	salt1, key1, err := loadSecrets(st)
+	k1, err := loadReceiptKey(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	salt2, key2, err := loadSecrets(st)
+	k2, err := loadReceiptKey(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(salt1, salt2) || !key1.Equal(key2) {
-		t.Fatal("a second instance got different secrets")
+	if !k1.Equal(k2) {
+		t.Fatal("a second instance got a different receipt key")
 	}
 }
 
-func TestSecretsFromEnvironment(t *testing.T) {
-	salt, key, err := newSecrets()
+func TestReceiptKeyFromEnvironment(t *testing.T) {
+	key, err := newReceiptKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TAP_PHONE_SALT", salt)
 	t.Setenv("TAP_RECEIPT_KEY", key)
-	got, _, err := loadSecrets(storetest.New(t))
-	if err != nil || len(got) != 32 {
-		t.Fatalf("%v %d", err, len(got))
+	if _, err := loadReceiptKey(storetest.New(t)); err != nil {
+		t.Fatal(err)
 	}
-	t.Setenv("TAP_RECEIPT_KEY", "")
-	if _, _, err := loadSecrets(storetest.New(t)); err == nil {
-		t.Fatal("half the secrets should be an error")
+	t.Setenv("TAP_RECEIPT_KEY", "not-a-key")
+	if _, err := loadReceiptKey(storetest.New(t)); err == nil {
+		t.Fatal("a bad key should be an error")
 	}
 }

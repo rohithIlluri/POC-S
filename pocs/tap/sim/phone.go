@@ -91,29 +91,35 @@ func (p *Phone) Do(method, path string, body, out any) error {
 
 // Onboard signs up (or in) with a phone number using the dev OTP flow,
 // then registers a fresh device key.
-func (p *Phone) Onboard(phone string) error {
-	var start struct {
-		DevCode string `json:"dev_code"`
-	}
-	if err := p.Do("POST", "/v1/auth/otp/start", map[string]string{"phone": phone}, &start); err != nil {
+// Onboard creates an account for p.Name with a fresh device key.
+func (p *Phone) Onboard() error {
+	key, err := protocol.GenerateDeviceKey()
+	if err != nil {
 		return err
 	}
-	if start.DevCode == "" {
-		return errors.New("server did not return a dev OTP; run it with -dev")
+	pub, err := protocol.EncodePublicKey(&key.PublicKey)
+	if err != nil {
+		return err
 	}
-	var verify struct {
-		Token string `json:"token"`
-		User  struct {
+	platform := p.Platform
+	if platform == "" {
+		platform = "sim"
+	}
+	var out struct {
+		Token    string `json:"token"`
+		DeviceID string `json:"device_id"`
+		User     struct {
 			ID string `json:"id"`
 		} `json:"user"`
 	}
-	if err := p.Do("POST", "/v1/auth/otp/verify", map[string]string{"phone": phone, "code": start.DevCode, "display_name": p.Name}, &verify); err != nil {
+	if err := p.Do("POST", "/v1/accounts", map[string]string{"display_name": p.Name, "public_key": pub, "attestation": "dev:sim", "platform": platform}, &out); err != nil {
 		return err
 	}
-	p.Token, p.UserID = verify.Token, verify.User.ID
-	return p.RegisterDevice()
+	p.Token, p.UserID, p.key, p.DeviceID = out.Token, out.User.ID, key, out.DeviceID
+	return nil
 }
 
+// RegisterDevice adds a second device key to a signed-in account.
 func (p *Phone) RegisterDevice() error {
 	key, err := protocol.GenerateDeviceKey()
 	if err != nil {

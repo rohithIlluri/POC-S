@@ -18,7 +18,6 @@ func TestScenarios(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.DevOTP = true
 	cfg.ClaimWait = 2 * time.Second // the relay scenario waits this out
 	cfg.Logf = nil
 	srv, err := server.New(cfg, storetest.New(t))

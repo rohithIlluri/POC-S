@@ -24,7 +24,6 @@ func main() {
 		if err != nil {
 			fail(err)
 		}
-		cfg.DevOTP = true
 		cfg.Logf = nil
 		srv, err := server.New(cfg, store.NewMemory())
 		if err != nil {

@@ -15,7 +15,6 @@ type User struct {
 	ID          string    `json:"id"`
 	DisplayName string    `json:"display_name"`
 	PhotoURL    string    `json:"photo_url,omitempty"`
-	PhoneHash   string    `json:"-"`
 	CreatedAt   time.Time `json:"created_at"`
 	Frozen      bool      `json:"frozen,omitempty"`       // tapping disabled after repeat reports
 	GameOptOut  bool      `json:"game_opt_out,omitempty"` // sits out Outbreak: their taps never bite, cure or count
@@ -150,19 +149,6 @@ type PropsVote struct {
 	CreatedAt time.Time
 }
 
-// OTP tracks one phone number's sign-in codes within a rolling window. It
-// is keyed by the phone's salted hash and holds only a hash of the code, so
-// the table never contains a phone number or a usable code.
-type OTP struct {
-	PhoneHash string
-	CodeHash  string
-	Expires   time.Time
-	Attempts  int // wrong guesses in this window, across codes
-	Window    time.Time
-	Starts    int
-	LastStart time.Time
-}
-
 // Relay carries the second half of a QR tap: the phone that scanned a QR
 // code posts its nonce and ephemeral key for the phone that showed it. It is
 // transport only; the signed claims still prove the handshake.
@@ -210,7 +196,6 @@ type Store interface {
 // return copies; changes take effect only through the Put methods.
 type Tx interface {
 	User(id string) (User, bool)
-	UserByPhone(phoneHash string) (User, bool)
 	PutUser(User)
 	DeleteUser(id string)
 
@@ -225,10 +210,6 @@ type Tx interface {
 	PutNonce(Nonce)
 
 	PruneHandshakes(before time.Time) // drop nonces, pending claims and relays older than before
-	OTP(phoneHash string) (OTP, bool)
-	PutOTP(OTP)
-	DeleteOTP(phoneHash string)
-	PruneOTPs(windowBefore time.Time)
 	Relay(toNonce string) (Relay, bool)
 	PutRelay(Relay)
 	// Secret returns the server secret named name, storing make() under it

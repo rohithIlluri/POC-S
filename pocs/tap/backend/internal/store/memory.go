@@ -15,7 +15,6 @@ import (
 type Memory struct {
 	mu       sync.Mutex
 	users    map[string]User
-	byPhone  map[string]string
 	sessions map[string]session
 	devices  map[string]Device
 	nonces   map[string]Nonce
@@ -31,7 +30,6 @@ type Memory struct {
 	rounds   map[[2]string]PropsRound
 	votes    []PropsVote
 	attempts []Attempt
-	otps     map[string]OTP
 	relays   map[string]Relay
 	secrets  map[string]string
 	players  map[[2]string]GamePlayer // (user, week)
@@ -45,11 +43,11 @@ type session struct {
 
 func NewMemory() *Memory {
 	return &Memory{
-		users: map[string]User{}, byPhone: map[string]string{}, sessions: map[string]session{},
+		users: map[string]User{}, sessions: map[string]session{},
 		devices: map[string]Device{}, nonces: map[string]Nonce{}, pending: map[string][]PendingClaim{},
 		taps: map[string]Tap{}, tapByKey: map[string]string{}, edges: map[[2]string]Edge{},
 		meta: map[[2]string]EdgeMeta{}, blocks: map[[2]string]bool{}, events: map[string]Event{},
-		rounds: map[[2]string]PropsRound{}, players: map[[2]string]GamePlayer{}, otps: map[string]OTP{}, relays: map[string]Relay{}, secrets: map[string]string{}, outbreak: map[[2]string]time.Time{},
+		rounds: map[[2]string]PropsRound{}, players: map[[2]string]GamePlayer{}, relays: map[string]Relay{}, secrets: map[string]string{}, outbreak: map[[2]string]time.Time{},
 	}
 }
 
@@ -63,31 +61,16 @@ type memTx Memory
 
 func (t *memTx) User(id string) (User, bool) { u, ok := t.users[id]; return u, ok }
 
-func (t *memTx) UserByPhone(h string) (User, bool) {
-	id, ok := t.byPhone[h]
-	if !ok {
-		return User{}, false
-	}
-	return t.User(id)
-}
-
-func (t *memTx) PutUser(u User) {
-	t.users[u.ID] = u
-	if u.PhoneHash != "" {
-		t.byPhone[u.PhoneHash] = u.ID
-	}
-}
+func (t *memTx) PutUser(u User) { t.users[u.ID] = u }
 
 // DeleteUser removes the account and everything that names it: devices,
 // sessions, edges, notes, blocks, reports and event memberships. Tap rows
 // keep the other side's history but lose this user's id.
 func (t *memTx) DeleteUser(id string) {
-	u, ok := t.users[id]
-	if !ok {
+	if _, ok := t.users[id]; !ok {
 		return
 	}
 	delete(t.users, id)
-	delete(t.byPhone, u.PhoneHash)
 	for tok, s := range t.sessions {
 		if s.userID == id {
 			delete(t.sessions, tok)
@@ -150,18 +133,6 @@ func (t *memTx) DeleteUser(id string) {
 		}
 		p.Allies = slices.DeleteFunc(p.Allies, func(a string) bool { return a == id })
 		t.players[k] = p
-	}
-}
-
-func (t *memTx) OTP(h string) (OTP, bool) { o, ok := t.otps[h]; return o, ok }
-func (t *memTx) PutOTP(o OTP)             { t.otps[o.PhoneHash] = o }
-func (t *memTx) DeleteOTP(h string)       { delete(t.otps, h) }
-
-func (t *memTx) PruneOTPs(windowBefore time.Time) {
-	for h, o := range t.otps {
-		if o.Window.Before(windowBefore) {
-			delete(t.otps, h)
-		}
 	}
 }
 

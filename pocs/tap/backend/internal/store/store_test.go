@@ -26,7 +26,7 @@ func tx(t *testing.T, st store.Store, fn func(store.Tx)) {
 func seedUsers(t *testing.T, st store.Store, ids ...string) {
 	tx(t, st, func(x store.Tx) {
 		for _, id := range ids {
-			x.PutUser(store.User{ID: id, DisplayName: id, PhoneHash: "h_" + id, CreatedAt: t0})
+			x.PutUser(store.User{ID: id, DisplayName: id, CreatedAt: t0})
 		}
 	})
 }
@@ -35,8 +35,8 @@ func TestUsersSessionsDevices(t *testing.T) {
 	st := storetest.New(t)
 	seedUsers(t, st, "usr_a")
 	tx(t, st, func(x store.Tx) {
-		if u, ok := x.UserByPhone("h_usr_a"); !ok || u.ID != "usr_a" || !u.CreatedAt.Equal(t0) {
-			t.Errorf("UserByPhone = %+v %v", u, ok)
+		if u, ok := x.User("usr_a"); !ok || u.DisplayName != "usr_a" || !u.CreatedAt.Equal(t0) {
+			t.Errorf("User = %+v %v", u, ok)
 		}
 		if _, ok := x.User("usr_missing"); ok {
 			t.Error("missing user found")
@@ -166,8 +166,8 @@ func TestTapsEdgesAndEvents(t *testing.T) {
 		x.DeleteUser("usr_a")
 	})
 	tx(t, st, func(x store.Tx) {
-		if _, ok := x.UserByPhone("h_usr_a"); ok {
-			t.Error("deleted user still found by phone")
+		if _, ok := x.User("usr_a"); ok {
+			t.Error("deleted user still found")
 		}
 		if len(x.EdgesOf("usr_b")) != 0 {
 			t.Error("deleted user's edges remain")

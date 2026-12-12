@@ -58,11 +58,7 @@ func (s *Server) runJanitor() {
 
 func (s *Server) pruneHandshakes() {
 	cutoff := s.cfg.Now().Add(-(s.cfg.NonceTTL + s.cfg.ClaimWait + time.Minute))
-	if err := s.st.Tx(func(tx store.Tx) error {
-		tx.PruneHandshakes(cutoff)
-		tx.PruneOTPs(s.cfg.Now().Add(-otpWindow))
-		return nil
-	}); err != nil {
+	if err := s.st.Tx(func(tx store.Tx) error { tx.PruneHandshakes(cutoff); return nil }); err != nil {
 		s.cfg.Logf("prune handshakes: %v", err)
 	}
 }
