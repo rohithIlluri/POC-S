@@ -260,7 +260,7 @@ func (s *Server) handleExport(w http.ResponseWriter, _ *http.Request, userID str
 			ou, _ := tx.User(other)
 			conns = append(conns, conn{ou.DisplayName, e.CreatedAt, e.TapCount, tx.Meta(userID, other).Note, string(e.Status)})
 		}
-		resp = map[string]any{"user": u, "devices": tx.DevicesOf(userID), "connections": conns, "events": tx.EventsOf(userID)}
+		resp = map[string]any{"user": u, "devices": tx.DevicesOf(userID), "connections": conns, "events": tx.EventsOf(userID), "outbreak": tx.GameHistory(userID)}
 		return nil
 	}); err != nil {
 		writeErr(w, err)

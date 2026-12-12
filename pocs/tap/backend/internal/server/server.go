@@ -38,6 +38,7 @@ type Config struct {
 	PropsOptions         int    // connections offered per poll
 	PropsMinConnections  int    // Props unlocks at this many connections
 	PropsHintMin         int    // an event hint needs this many of the user's connections there
+	GameAllies           int    // Outbreak: distinct non-zombies a human taps to become immune
 	AdminToken           string // bearer token for /v1/admin/stats; empty disables it
 	DevOTP               bool   // return OTP codes in the response instead of sending SMS
 	PhoneSalt            []byte // HMAC key for phone hashes
@@ -77,6 +78,7 @@ func DefaultConfig() (Config, error) {
 		PropsOptions:         4,
 		PropsMinConnections:  5,
 		PropsHintMin:         5,
+		GameAllies:           3,
 		PhoneSalt:            salt,
 		ReceiptKey:           key,
 		Attest:               DevAttest{},
@@ -157,6 +159,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/props/card", s.authed(s.handlePropsCard))
 	s.mux.HandleFunc("GET /v1/props/card.svg", s.authed(s.handlePropsCardSVG))
 	s.mux.HandleFunc("GET /props", s.handlePropsInvite)
+	s.mux.HandleFunc("GET /v1/game", s.authed(s.handleGame))
+	s.mux.HandleFunc("PUT /v1/game", s.authed(s.handleGameSettings))
 	s.mux.HandleFunc("GET /v1/admin/stats", s.handleStats)
 
 	if s.cfg.Static != nil {

@@ -46,6 +46,7 @@ type person struct {
 	Note        string    `json:"note,omitempty"`
 	Place       string    `json:"place,omitempty"` // geohash 7; empty when either side hid it
 	EventID     string    `json:"event_id,omitempty"`
+	Game        string    `json:"game,omitempty"` // Outbreak side this week; empty when either of you sits out
 }
 
 type group struct {
@@ -94,6 +95,15 @@ func (s *Server) handlePeople(w http.ResponseWriter, _ *http.Request, userID str
 				groups = append(groups, g)
 			}
 			g.People = append(g.People, p)
+		}
+		me, _ := tx.User(userID)
+		if !me.GameOptOut {
+			states := peopleStates(tx, userID, isoWeek(s.cfg.Now()))
+			for _, g := range groups {
+				for i := range g.People {
+					g.People[i].Game = string(states[g.People[i].UserID])
+				}
+			}
 		}
 		return nil
 	}); err != nil {

@@ -355,3 +355,40 @@ func (p *Phone) PropsCard() (PropsCard, error) {
 	err := p.Do("GET", "/v1/props/card", nil, &c)
 	return c, err
 }
+
+// Game is a phone's view of this week's Outbreak.
+type Game struct {
+	Week    string `json:"week"`
+	Playing bool   `json:"playing"`
+	Me      struct {
+		State       string `json:"state"`
+		PatientZero bool   `json:"patient_zero"`
+		Bites       int    `json:"bites"`
+		Cures       int    `json:"cures"`
+		Allies      int    `json:"allies"`
+	} `json:"me"`
+	Last *struct {
+		TapID string `json:"tap_id"`
+		Event string `json:"event"`
+		Other string `json:"other"`
+	} `json:"last"`
+}
+
+// GameAfter waits until the event worker has played tapID, then returns
+// the phone's Outbreak state.
+func (p *Phone) GameAfter(tapID string, timeout time.Duration) (Game, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		var g Game
+		if err := p.Do("GET", "/v1/game", nil, &g); err != nil {
+			return g, err
+		}
+		if g.Last != nil && g.Last.TapID == tapID {
+			return g, nil
+		}
+		if time.Now().After(deadline) {
+			return g, fmt.Errorf("%s: tap %s not played after %s", p.Name, tapID, timeout)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}

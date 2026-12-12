@@ -188,11 +188,11 @@ func (t *pgTx) jsonArg(v any) []byte {
 
 // ---- users, sessions, devices ----
 
-const userCols = `id, display_name, photo_url, phone_hash, created_at, frozen`
+const userCols = `id, display_name, photo_url, phone_hash, created_at, frozen, game_opt_out`
 
 func scanUser(u *User) func(pgx.Row) error {
 	return func(r pgx.Row) error {
-		return r.Scan(&u.ID, &u.DisplayName, &u.PhotoURL, &u.PhoneHash, &u.CreatedAt, &u.Frozen)
+		return r.Scan(&u.ID, &u.DisplayName, &u.PhotoURL, &u.PhoneHash, &u.CreatedAt, &u.Frozen, &u.GameOptOut)
 	}
 }
 
@@ -209,15 +209,18 @@ func (t *pgTx) UserByPhone(h string) (User, bool) {
 }
 
 func (t *pgTx) PutUser(u User) {
-	t.exec(`INSERT INTO users (`+userCols+`) VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (id) DO UPDATE SET display_name = $2, photo_url = $3, phone_hash = $4, frozen = $6`,
-		u.ID, u.DisplayName, u.PhotoURL, u.PhoneHash, u.CreatedAt, u.Frozen)
+	t.exec(`INSERT INTO users (`+userCols+`) VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (id) DO UPDATE SET display_name = $2, photo_url = $3, phone_hash = $4, frozen = $6, game_opt_out = $7`,
+		u.ID, u.DisplayName, u.PhotoURL, u.PhoneHash, u.CreatedAt, u.Frozen, u.GameOptOut)
 }
 
 func (t *pgTx) DeleteUser(id string) {
 	t.exec(`UPDATE taps SET receipt = '{}'::jsonb, signature = '' WHERE user_a = $1 OR user_b = $1`, id) // the receipt names both users
 	t.exec(`UPDATE taps SET user_a = 'deleted', device_a = '' WHERE user_a = $1`, id)
 	t.exec(`UPDATE taps SET user_b = 'deleted', device_b = '' WHERE user_b = $1`, id)
+	t.exec(`UPDATE game_players SET turned_by = '' WHERE turned_by = $1`, id)
+	t.exec(`UPDATE game_players SET last_other = '' WHERE last_other = $1`, id)
+	t.exec(`UPDATE game_players SET allies = array_remove(allies, $1) WHERE $1 = ANY (allies)`, id)
 	t.exec(`DELETE FROM users WHERE id = $1`, id) // cascades to everything else
 }
 
@@ -592,4 +595,69 @@ func (t *pgTx) TapsSince(since time.Time) []Tap {
 		return nil
 	}, `SELECT `+tapCols+` FROM taps WHERE created_at >= $1 ORDER BY seq`, since)
 	return out
+}
+
+// ---- Outbreak ----
+
+const playerCols = `user_id, week, state, patient_zero, turned_by, bites, cures, allies, last_tap_id, last_event, last_other, updated_at`
+
+func scanPlayer(p *GamePlayer) func(pgx.Row) error {
+	return func(r pgx.Row) error {
+		var state string
+		err := r.Scan(&p.UserID, &p.Week, &state, &p.PatientZero, &p.TurnedBy, &p.Bites, &p.Cures, &p.Allies, &p.LastTapID, &p.LastEvent, &p.LastOther, &p.UpdatedAt)
+		p.State = GameState(state)
+		return err
+	}
+}
+
+func (t *pgTx) GamePlayer(userID, week string) (GamePlayer, bool) {
+	var p GamePlayer
+	ok := t.one(scanPlayer(&p), `SELECT `+playerCols+` FROM game_players WHERE user_id = $1 AND week = $2`, userID, week)
+	return p, ok
+}
+
+func (t *pgTx) GamePlayers(week string, userIDs []string) []GamePlayer {
+	var out []GamePlayer
+	t.many(func(rows pgx.Rows) error {
+		var p GamePlayer
+		if err := scanPlayer(&p)(rows); err != nil {
+			return err
+		}
+		out = append(out, p)
+		return nil
+	}, `SELECT `+playerCols+` FROM game_players WHERE week = $1 AND user_id = ANY ($2)`, week, userIDs)
+	return out
+}
+
+func (t *pgTx) GameHistory(userID string) []GamePlayer {
+	var out []GamePlayer
+	t.many(func(rows pgx.Rows) error {
+		var p GamePlayer
+		if err := scanPlayer(&p)(rows); err != nil {
+			return err
+		}
+		out = append(out, p)
+		return nil
+	}, `SELECT `+playerCols+` FROM game_players WHERE user_id = $1 ORDER BY week DESC`, userID)
+	return out
+}
+
+func (t *pgTx) PutGamePlayer(p GamePlayer) {
+	if p.Allies == nil {
+		p.Allies = []string{}
+	}
+	t.exec(`INSERT INTO game_players (`+playerCols+`) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		ON CONFLICT (user_id, week) DO UPDATE SET state = $3, patient_zero = $4, turned_by = $5, bites = $6, cures = $7,
+			allies = $8, last_tap_id = $9, last_event = $10, last_other = $11, updated_at = $12`,
+		p.UserID, p.Week, string(p.State), p.PatientZero, p.TurnedBy, p.Bites, p.Cures, p.Allies, p.LastTapID, p.LastEvent, p.LastOther, p.UpdatedAt)
+}
+
+func (t *pgTx) OutbreakStarted(week, cell string) bool {
+	var ok bool
+	t.scalar(&ok, `SELECT EXISTS (SELECT 1 FROM outbreaks WHERE week = $1 AND cell = $2)`, week, cell)
+	return ok
+}
+
+func (t *pgTx) PutOutbreak(week, cell string, at time.Time) {
+	t.exec(`INSERT INTO outbreaks (week, cell, started_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, week, cell, at)
 }

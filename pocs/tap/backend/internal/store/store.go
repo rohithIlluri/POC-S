@@ -17,7 +17,8 @@ type User struct {
 	PhotoURL    string    `json:"photo_url,omitempty"`
 	PhoneHash   string    `json:"-"`
 	CreatedAt   time.Time `json:"created_at"`
-	Frozen      bool      `json:"frozen,omitempty"` // tapping disabled after repeat reports
+	Frozen      bool      `json:"frozen,omitempty"`       // tapping disabled after repeat reports
+	GameOptOut  bool      `json:"game_opt_out,omitempty"` // sits out Outbreak: their taps never bite, cure or count
 }
 
 type Device struct {
@@ -149,6 +150,32 @@ type PropsVote struct {
 	CreatedAt time.Time
 }
 
+// GameState is a player's side in one week of Outbreak.
+type GameState string
+
+const (
+	GameHuman  GameState = "human"
+	GameZombie GameState = "zombie"
+	GameImmune GameState = "immune"
+)
+
+// GamePlayer is one user's Outbreak state for one ISO week. A user with no
+// row for the week is a human who has not tapped yet.
+type GamePlayer struct {
+	UserID      string    `json:"-"`
+	Week        string    `json:"week"`
+	State       GameState `json:"state"`
+	PatientZero bool      `json:"patient_zero"`
+	TurnedBy    string    `json:"-"` // who bit them last; cleared when that account is deleted
+	Bites       int       `json:"bites"`
+	Cures       int       `json:"cures"`
+	Allies      []string  `json:"-"` // distinct non-zombies tapped while human; enough of them make you immune
+	LastTapID   string    `json:"-"`
+	LastEvent   string    `json:"-"` // what LastTapID did to this player: bit, bitten, cured, cured_by, immune, patient_zero, or ""
+	LastOther   string    `json:"-"`
+	UpdatedAt   time.Time `json:"-"`
+}
+
 // Store runs fn as one transaction. Implementations must make fn's reads
 // and writes atomic with respect to other transactions.
 type Store interface {
@@ -206,6 +233,13 @@ type Tx interface {
 	PutPropsVote(PropsVote)
 	PropsVotesFor(pickedID string, since time.Time) []PropsVote // newest first
 	PropsVotesSince(since time.Time) int
+
+	GamePlayer(userID, week string) (GamePlayer, bool)
+	GamePlayers(week string, userIDs []string) []GamePlayer
+	PutGamePlayer(GamePlayer)
+	GameHistory(userID string) []GamePlayer // every week the user played, newest first
+	OutbreakStarted(week, cell string) bool
+	PutOutbreak(week, cell string, at time.Time)
 
 	PutAttempt(Attempt)
 	AttemptsSince(since time.Time) []Attempt

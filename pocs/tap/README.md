@@ -23,8 +23,12 @@ The demo shows two phones side by side. Each one is a separate client with its o
 
 - dragging the distance to 400 cm (a relay attack) — both sides are refused with `too_far`;
 - **Simulate a meetup** — five simulated attendees tap Phone 1, an event forms, and its recap card appears under Events;
-- **Simulate a Props week** — the attendees answer their weekly polls; open the Props tab on either phone to answer polls yourself, see what you were picked for, and share the weekly card;
-- Remove / Block in People, or Delete account under You.
+- the first tap starts this week's **Outbreak**: one phone is patient zero and bites the other, and both phones turn zombie green;
+- **Simulate → Meetup** — five people mingle (going immune), then each taps Phone 1, curing it, while Phone 2 stays a zombie; their people list shows who is on which side;
+- **Simulate → Props week** — the attendees answer their weekly polls; Props lives under **Play**, below Outbreak;
+- **⋯ → Remove / Block** in People, the Outbreak switch and Delete account under You.
+
+The UI has four tabs (Tap, People, Play, You). Its only accent colour is your Outbreak side: white for human, green for zombie, blue for immune.
 
 Container image: `docker build -t tapd .` (21 MB, distroless, non-root). Cloud Run + Cloud SQL staging steps, and what must be true before a public pilot, are in [`deploy/README.md`](deploy/README.md).
 
@@ -47,6 +51,7 @@ go run ./backend/cmd/tapsim -burst 500
 ok    happy path                       Alice saw Bob, Bob saw Alice, 3ms
 ok    replay rejected                  spent nonce refused (nonce_used)
 ok    relay across rooms rejected      4 m measurement refused (too_far)
+ok    outbreak week                    Ada was patient zero; Cy went immune and cured them; the cure chained to Ben and Fay
 ok    meetup forms an event            Met 5 humans at STL Go Meetup. Zero bots.
 ok    burst of 500 simultaneous taps   500 taps in 644ms, p50 538ms, p99 625ms
 ```
@@ -84,6 +89,8 @@ Retries are idempotent on the nonce pair, so a dropped response never makes a se
 | `GET /v1/props/inbox` | What you were picked for: prompt, date, event hint; never the voter |
 | `GET /v1/props/card`, `…/card.svg` | Weekly card ("N people I've actually met picked me") at story size |
 | `GET /props` | Where a shared card's link lands: "You can't send Props online. Meet them." |
+| `GET /v1/game` | This week's Outbreak: your side, bites, cures, progress to immunity, what your last tap did, your people's sides |
+| `PUT /v1/game` | `{"playing": false}` sits out; `true` rejoins |
 | `GET /v1/me`, `GET /v1/me/export`, `DELETE /v1/me` | Profile, data export, deletion |
 | `GET /v1/admin/stats` | Pilot metrics (bearer `TAP_ADMIN_TOKEN`; 404 without it) |
 
@@ -96,6 +103,24 @@ tbh-style compliment polls where only people you have tapped can pick you ([desi
 - only active connections appear as options or count on a card, so a removal or block drops someone out in both directions at once, and deleting an account takes its votes with it;
 - Props unlocks at 5 connections, picks show a date (never a time), and an event hint ("someone from DevFest") appears only when that event holds 5+ of your connections;
 - no response carries the voter — a test checks the inbox, card and card image for the voter's id and name.
+
+## Outbreak
+
+A weekly game of zombie tag played through taps ([`game.go`](backend/internal/server/game.go)). There's no separate game action: the tap that connects two people is also the move.
+
+- **Zombies** tap a human to turn them.
+- **Humans** tap 3 different humans to go immune.
+- **Immune** tap a zombie to cure them, and the cured are immune too.
+
+Each Monday (UTC) everyone is human again. The first tap of the week in each ~5 km cell (geohash 5) starts the outbreak there. One of the two people becomes patient zero, chosen by a hash of the week and their ids so neither phone can steer it, and bites the other on the spot. A zombie who travels to a cell with no outbreak brings it with them, and no new patient zero is picked.
+
+Every side wants to tap someone: zombies need humans, humans need humans, and the immune need zombies. So the game drives the north-star metric instead of teaching people to avoid each other. Bites chain, and cures chain too, because everyone a cure reaches can cure the next zombie. Zombies surge early in the week, immunity catches up late, and immune is final until Monday.
+
+Product and safety rules:
+- Moves are played by the event worker, in commit order, so the claim path stays conflict-free under a venue burst. The phone shows what the tap did a moment after the match.
+- Only people you've met can see your side: in your People list and as counts under Play.
+- Anyone can sit out (You → Outbreak). Someone who sits out is never bitten, cured or counted, their taps do nothing to anyone, and their taps never start an outbreak.
+- Deleting an account removes its game rows and clears its id from anyone it bit. Data export includes every week played.
 
 ## Real vs. stubbed
 
@@ -112,6 +137,7 @@ tbh-style compliment polls where only people you have tapped can pick you ([desi
 | Instances | One (`--max-instances=1`): sign-in codes are in-process | Move OTP state into the database, then scale out |
 | OTP abuse limits | Per phone: 5 codes/h, 30 s apart, 5 wrong guesses/h across codes | Plus per-IP limits at the gateway |
 | Short-range radio | Simulated (demo slider, `sim` package) | BLE + ultrasonic, UWB in the native apps |
+| Outbreak | Real: weekly rounds, per-cell patient zero, bites/immunity/cures, sit-out, played by the event worker | Push notification when you're bitten or cured |
 | Props (tbh-style polls) | Real: curated prompts, real votes only, unlock at 5, removal/block/deletion honoured | Instagram Sharing to Stories + Snapchat Creative Kit in the apps |
 
 ## Layout

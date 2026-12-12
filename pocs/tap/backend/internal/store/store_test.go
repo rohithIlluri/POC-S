@@ -381,3 +381,53 @@ func TestMetricsRecords(t *testing.T) {
 		}
 	})
 }
+
+func TestGamePlayersAndOutbreaks(t *testing.T) {
+	st := storetest.New(t)
+	seedUsers(t, st, "usr_a", "usr_b", "usr_c")
+	tx(t, st, func(x store.Tx) {
+		u, _ := x.User("usr_c")
+		u.GameOptOut = true
+		x.PutUser(u)
+		x.PutGamePlayer(store.GamePlayer{UserID: "usr_a", Week: "2026-W50", State: store.GameZombie, PatientZero: true, Bites: 1, UpdatedAt: t0})
+		x.PutGamePlayer(store.GamePlayer{UserID: "usr_b", Week: "2026-W50", State: store.GameZombie, TurnedBy: "usr_a",
+			LastTapID: "tap_1", LastEvent: "bitten", LastOther: "usr_a", UpdatedAt: t0})
+		x.PutGamePlayer(store.GamePlayer{UserID: "usr_b", Week: "2026-W49", State: store.GameHuman, Allies: []string{"usr_a", "usr_c"}, UpdatedAt: t0})
+		x.PutOutbreak("2026-W50", "9yzgd", t0)
+		x.PutOutbreak("2026-W50", "9yzgd", t0) // idempotent
+	})
+	tx(t, st, func(x store.Tx) {
+		if u, _ := x.User("usr_c"); !u.GameOptOut {
+			t.Error("opt-out lost")
+		}
+		p, ok := x.GamePlayer("usr_b", "2026-W50")
+		if !ok || p.State != store.GameZombie || p.TurnedBy != "usr_a" || p.LastEvent != "bitten" || p.LastTapID != "tap_1" {
+			t.Errorf("GamePlayer = %+v %v", p, ok)
+		}
+		if _, ok := x.GamePlayer("usr_c", "2026-W50"); ok {
+			t.Error("player found who never played")
+		}
+		if ps := x.GamePlayers("2026-W50", []string{"usr_a", "usr_b", "usr_c"}); len(ps) != 2 {
+			t.Errorf("GamePlayers = %+v", ps)
+		}
+		if h := x.GameHistory("usr_b"); len(h) != 2 || h[0].Week != "2026-W50" || len(h[1].Allies) != 2 {
+			t.Errorf("GameHistory = %+v", h)
+		}
+		if !x.OutbreakStarted("2026-W50", "9yzgd") || x.OutbreakStarted("2026-W51", "9yzgd") || x.OutbreakStarted("2026-W50", "9yzge") {
+			t.Error("OutbreakStarted wrong")
+		}
+		x.DeleteUser("usr_a")
+	})
+	tx(t, st, func(x store.Tx) {
+		if _, ok := x.GamePlayer("usr_a", "2026-W50"); ok {
+			t.Error("deleted user's game row remains")
+		}
+		p, _ := x.GamePlayer("usr_b", "2026-W50")
+		if p.TurnedBy != "" || p.LastOther != "" {
+			t.Errorf("deleted user still named: %+v", p)
+		}
+		if h, _ := x.GamePlayer("usr_b", "2026-W49"); len(h.Allies) != 1 || h.Allies[0] != "usr_c" {
+			t.Errorf("deleted user still an ally: %+v", h.Allies)
+		}
+	})
+}

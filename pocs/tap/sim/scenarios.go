@@ -8,6 +8,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/rohithIlluri/POC-S/pocs/tap/protocol"
 )
 
 // Scenario is one end-to-end check against a running server.
@@ -119,6 +121,7 @@ func Scenarios(burstPairs int) []Scenario {
 			}
 			return "4 m measurement refused (too_far)", nil
 		}},
+		{"outbreak week", outbreak},
 		{"meetup forms an event", func(base string) (string, error) {
 			ps, err := onboardAll(base, "Host", "Ana", "Ben", "Cai", "Dev", "Eve")
 			if err != nil {
@@ -198,6 +201,74 @@ func Scenarios(burstPairs int) []Scenario {
 			return burst(base, burstPairs)
 		}},
 	}
+}
+
+// outbreak plays a week of Outbreak in a cell no earlier run has used: the
+// first tap makes a patient zero, zombies spread, a human tapping three
+// others turns immune and cures one, and the cure chains.
+func outbreak(base string) (string, error) {
+	ps, err := onboardAll(base, "Ada", "Ben", "Cy", "Dee", "Eli", "Fay")
+	if err != nil {
+		return "", err
+	}
+	m := DefaultMeasurement()
+	lat, _ := rand.Int(rand.Reader, big.NewInt(100_000))
+	lon, _ := rand.Int(rand.Reader, big.NewInt(300_000))
+	m.Geohash = protocol.Geohash(-60+float64(lat.Int64())/1000, -150+float64(lon.Int64())/1000, 7) // open ocean: a fresh cell
+	play := func(a, b *Phone) (Game, Game, error) {
+		ra, _, err := Handshake(a, b, m, m)
+		if err == nil {
+			err = matched(ra)
+		}
+		if err != nil {
+			return Game{}, Game{}, err
+		}
+		ga, err := a.GameAfter(ra.Match.Receipt.TapID, 5*time.Second)
+		if err != nil {
+			return Game{}, Game{}, err
+		}
+		gb, err := b.GameAfter(ra.Match.Receipt.TapID, 5*time.Second)
+		return ga, gb, err
+	}
+	ga, gb, err := play(ps[0], ps[1])
+	if err != nil {
+		return "", err
+	}
+	zero, humans := ps[0], ps[2:]
+	if gb.Me.PatientZero {
+		zero = ps[1]
+	}
+	if ga.Me.State != "zombie" || gb.Me.State != "zombie" || ga.Me.PatientZero == gb.Me.PatientZero {
+		return "", fmt.Errorf("first tap should make one patient zero who bites the other: %+v / %+v", ga.Me, gb.Me)
+	}
+	// Cy taps three humans and turns immune.
+	for _, h := range humans[1:] {
+		if _, _, err := play(humans[0], h); err != nil {
+			return "", err
+		}
+	}
+	gc, _, err := play(humans[0], zero)
+	if err != nil {
+		return "", err
+	}
+	if gc.Me.State != "immune" || gc.Me.Cures != 1 || gc.Last.Event != "cured" {
+		return "", fmt.Errorf("Cy should be immune and cure patient zero: %+v %+v", gc.Me, gc.Last)
+	}
+	// The other zombie bites Fay, then the cured patient zero cures them both.
+	other := ps[0]
+	if zero == ps[0] {
+		other = ps[1]
+	}
+	fay := ps[5]
+	if _, gf, err := play(other, fay); err != nil || gf.Me.State != "zombie" {
+		return "", fmt.Errorf("Fay should be bitten: %+v %v", gf.Me, err)
+	}
+	for _, z := range []*Phone{other, fay} {
+		if _, gz, err := play(zero, z); err != nil || gz.Me.State != "immune" {
+			return "", fmt.Errorf("%s should be cured by the cured: %+v %v", z.Name, gz.Me, err)
+		}
+	}
+	return fmt.Sprintf("%s was patient zero; Cy went immune and cured them; the cure chained to %s and Fay", zero.Name, other.Name), nil
 }
 
 func burst(base string, pairs int) (string, error) {

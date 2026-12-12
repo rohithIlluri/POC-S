@@ -2,6 +2,7 @@ package store
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +31,8 @@ type Memory struct {
 	rounds   map[[2]string]PropsRound
 	votes    []PropsVote
 	attempts []Attempt
+	players  map[[2]string]GamePlayer // (user, week)
+	outbreak map[[2]string]time.Time  // (week, cell)
 }
 
 type session struct {
@@ -43,7 +46,7 @@ func NewMemory() *Memory {
 		devices: map[string]Device{}, nonces: map[string]Nonce{}, pending: map[string][]PendingClaim{},
 		taps: map[string]Tap{}, tapByKey: map[string]string{}, edges: map[[2]string]Edge{},
 		meta: map[[2]string]EdgeMeta{}, blocks: map[[2]string]bool{}, events: map[string]Event{},
-		rounds: map[[2]string]PropsRound{},
+		rounds: map[[2]string]PropsRound{}, players: map[[2]string]GamePlayer{}, outbreak: map[[2]string]time.Time{},
 	}
 }
 
@@ -131,7 +134,58 @@ func (t *memTx) DeleteUser(id string) {
 	}
 	t.votes = slices.DeleteFunc(t.votes, func(v PropsVote) bool { return v.VoterID == id || v.PickedID == id })
 	t.attempts = slices.DeleteFunc(t.attempts, func(a Attempt) bool { return a.UserID == id })
+	for k, p := range t.players {
+		if k[0] == id {
+			delete(t.players, k)
+			continue
+		}
+		if p.TurnedBy == id {
+			p.TurnedBy = ""
+		}
+		if p.LastOther == id {
+			p.LastOther = ""
+		}
+		p.Allies = slices.DeleteFunc(p.Allies, func(a string) bool { return a == id })
+		t.players[k] = p
+	}
 }
+
+func clonePlayer(p GamePlayer) GamePlayer { p.Allies = slices.Clone(p.Allies); return p }
+
+func (t *memTx) GamePlayer(userID, week string) (GamePlayer, bool) {
+	p, ok := t.players[[2]string{userID, week}]
+	return clonePlayer(p), ok
+}
+
+func (t *memTx) GamePlayers(week string, userIDs []string) []GamePlayer {
+	var out []GamePlayer
+	for _, id := range userIDs {
+		if p, ok := t.players[[2]string{id, week}]; ok {
+			out = append(out, clonePlayer(p))
+		}
+	}
+	return out
+}
+
+func (t *memTx) GameHistory(userID string) []GamePlayer {
+	var out []GamePlayer
+	for k, p := range t.players {
+		if k[0] == userID {
+			out = append(out, clonePlayer(p))
+		}
+	}
+	slices.SortFunc(out, func(a, b GamePlayer) int { return strings.Compare(b.Week, a.Week) })
+	return out
+}
+
+func (t *memTx) PutGamePlayer(p GamePlayer) { t.players[[2]string{p.UserID, p.Week}] = clonePlayer(p) }
+
+func (t *memTx) OutbreakStarted(week, cell string) bool {
+	_, ok := t.outbreak[[2]string{week, cell}]
+	return ok
+}
+
+func (t *memTx) PutOutbreak(week, cell string, at time.Time) { t.outbreak[[2]string{week, cell}] = at }
 
 func (t *memTx) PutSession(token, userID string, expires time.Time) {
 	t.sessions[token] = session{userID, expires}

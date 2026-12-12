@@ -62,7 +62,11 @@ func (s *Server) runEventWorker() {
 func (s *Server) processTap(id string) {
 	err := s.st.Tx(func(tx store.Tx) error {
 		tp, ok := tx.Tap(id)
-		if !ok || tp.EventID != "" {
+		if !ok {
+			return nil
+		}
+		s.playTap(tx, tp)
+		if tp.EventID != "" {
 			return nil
 		}
 		if evID := s.assignEvent(tx, tp); evID != "" {
