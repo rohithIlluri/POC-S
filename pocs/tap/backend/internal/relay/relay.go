@@ -37,7 +37,8 @@ import (
 
 type Config struct {
 	Now    func() time.Time
-	Static fs.FS // the web app; nil serves only the API
+	Static fs.FS  // the web app; nil serves only the API
+	Store  string // which store, for /healthz: "memory" or "postgres"
 	Logf   func(format string, args ...any)
 
 	RadarM        float64       // how far the radar reaches
@@ -68,7 +69,9 @@ type Server struct {
 
 func New(cfg Config, st store.Store) *Server {
 	s := &Server{cfg: cfg, st: st, mux: http.NewServeMux()}
-	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
+	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, 200, map[string]string{"status": "ok", "store": s.cfg.Store})
+	})
 	s.mux.HandleFunc("POST /v1/radar", s.signed(s.handleRadar))
 	s.mux.HandleFunc("DELETE /v1/radar", s.signed(s.handleRadarOff))
 	s.mux.HandleFunc("POST /v1/send", s.signed(s.handleSend))
