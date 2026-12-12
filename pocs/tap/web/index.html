@@ -2,14 +2,22 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0c0c0d">
-  <meta name="description" content="Tap: see who is around you right now, say hi, and connect. Name only. Nothing is stored on our end.">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#08080a">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="See who's around you right now. Say hi. If you both like it, connect. Name only. Nothing is stored on our end.">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Tap">
   <title>Tap</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="manifest" href="manifest.json">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main class="phone" id="app" aria-label="Tap"></main>
+  <div class="phone" id="app" aria-label="Tap"></div>
   <noscript><p class="center">Tap needs JavaScript.</p></noscript>
   <script type="module" src="app.js"></script>
 </body>
