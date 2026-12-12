@@ -114,7 +114,7 @@ let booted = false; // until the saved session loads, draw nothing rather than f
 class AppPhone extends Phone {
   constructor(root) {
     super(root, 'Tap', { name: '' });
-    this.mode = 'show';
+    this.mode = 'home';
   }
 
   async restore() {
@@ -158,11 +158,44 @@ class AppPhone extends Phone {
   renderTap(screen) {
     if (this.result) {
       super.renderTap(screen);
-      screen.append(h('button', { class: 'go ghost', onclick: () => { this.result = null; this.render(); } }, 'Tap someone else'));
+      screen.append(h('button', { class: 'go ghost', onclick: () => this.goTo('home') }, 'Done'));
       return;
     }
     if (this.mode === 'scan') return this.renderScan(screen);
-    this.renderShow(screen);
+    if (this.mode === 'show') return this.renderShow(screen);
+    this.renderHome(screen);
+  }
+
+  goTo(mode) {
+    Object.assign(this, { mode, result: null });
+    this.render();
+  }
+
+  // renderHome is the start of a tap: one of you shows a code, the other
+  // scans it. Nothing is on screen until someone picks.
+  renderHome(screen) {
+    const firstTime = !localStorage.getItem('tap.tapped');
+    screen.append(
+      h('div', { class: 'home' },
+        h('h2', {}, 'Met someone?'),
+        h('p', { class: 'home-title' }, 'Tap phones.'),
+        firstTime && h('p', { class: 'sub' }, 'One of you shows a code, the other scans it. That\'s the whole thing.')),
+      h('button', { class: 'go', onclick: () => this.goTo('show') }, 'Show my code'),
+      h('button', { class: 'go ghost', onclick: () => this.goTo('scan') }, 'Scan their code'),
+      this.side && h('p', { class: 'move home-move' }, ...this.idleLine()),
+      this.locationLink(),
+    );
+  }
+
+  locationLink() {
+    if (here) return '';
+    return h('p', { class: 'center' }, h('button', {
+      class: 'link',
+      onclick: async (e) => {
+        locationAsked = true;
+        e.target.textContent = (await locate({ prompt: true })) ? 'Location on' : 'Location is off in your browser settings';
+      },
+    }, locationAsked ? 'Location is off' : 'Turn on location (rough area only)'));
   }
 
   // renderShow shows this phone's code and waits for someone to scan it.
@@ -172,18 +205,9 @@ class AppPhone extends Phone {
     screen.append(
       h('div', { class: 'qr-wrap' }, canvas),
       line,
-      h('button', { class: 'go', onclick: () => { this.mode = 'scan'; this.render(); } }, 'Scan their code'),
-      this.side && h('p', { class: 'move' }, ...this.idleLine()),
+      h('p', { class: 'center' }, h('button', { class: 'link', onclick: () => this.goTo('home') }, 'Cancel')),
+      this.locationLink(),
     );
-    if (!here) {
-      screen.append(h('p', { class: 'center' }, h('button', {
-        class: 'link',
-        onclick: async (e) => {
-          locationAsked = true;
-          e.target.textContent = (await locate({ prompt: true })) ? 'Location on' : 'Location is off in your browser settings';
-        },
-      }, locationAsked ? 'Location is off' : 'Turn on location (rough area only)')));
-    }
     const run = new AbortController();
     this.tapRun = run;
     this.showLoop(canvas, line, run.signal).catch((e) => {
@@ -219,7 +243,7 @@ class AppPhone extends Phone {
     screen.append(
       h('div', { class: 'qr-wrap' }, video),
       line,
-      h('button', { class: 'go ghost', onclick: () => { this.mode = 'show'; this.render(); } }, 'Show my code'),
+      h('p', { class: 'center' }, h('button', { class: 'link', onclick: () => this.goTo('home') }, 'Cancel')),
     );
     const run = new AbortController();
     this.tapRun = run;
@@ -279,8 +303,9 @@ class AppPhone extends Phone {
 
   async done(r) {
     this.stopTap();
-    Object.assign(this, { mode: 'show', result: r, tab: 'tap', open: null });
+    Object.assign(this, { mode: 'home', result: r, tab: 'tap', open: null });
     if (r.status === 'matched') {
+      localStorage.setItem('tap.tapped', '1');
       this.buzz();
       await this.refreshGame(r.receipt.tap_id).catch(() => {});
     }

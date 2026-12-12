@@ -21,7 +21,7 @@ Migrations in `backend/internal/store/migrations/` apply on start. The receipt-s
 
 `/` is Tap for one real phone. Sign-in is just a name: the browser makes a non-extractable device key, keeps it in IndexedDB, and that key is the account. No phone number, email or password is ever asked for or stored.
 
-Phones' browsers have no short-range radio, so a tap goes over a QR code. One phone shows a code (a fresh nonce and ephemeral key every 12 s); the other taps **Scan their code**, or points its camera app at it. Both then sign the same claim the native apps sign over BLE, and the server checks nonces, clocks, and that the two phones' rough locations (geohash-7, about 150 m, only if location is on) are within 1.5 km. One phone with location on is enough.
+Phones' browsers have no short-range radio, so a tap goes over a QR code. The Tap screen starts with two buttons. One person taps **Show my code** (a fresh nonce and ephemeral key every 12 s); the other taps **Scan their code**, or points their camera app at it. Both then sign the same claim the native apps sign over BLE, and the server checks nonces, clocks, and that the two phones' rough locations (geohash-7, about 150 m, only if location is on) are within 1.5 km. One phone with location on is enough.
 
 ### Deploy on Vercel
 

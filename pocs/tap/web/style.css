@@ -218,3 +218,11 @@ body.app { background: var(--bg); color: var(--ink); }
 .cam { object-fit: cover; background: var(--surface); }
 .go.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
 .top a { color: inherit; }
+
+/* Tap: start screen */
+.home { text-align: center; padding: 15vh 0 28px; }
+.home h2 { margin: 0; font-size: 22px; color: var(--muted); font-weight: 600; }
+.home-title { font-size: 44px; font-weight: 800; letter-spacing: -0.04em; margin: 2px 0 12px; color: var(--side); }
+.home .sub { max-width: 280px; margin: 0 auto; }
+.go + .go { margin-top: 10px; }
+.home-move { margin-top: 22px; }
