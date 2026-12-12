@@ -146,7 +146,12 @@ func (s *Server) handleExport(w http.ResponseWriter, _ *http.Request, userID str
 			ou, _ := tx.User(other)
 			conns = append(conns, conn{ou.DisplayName, e.CreatedAt, e.TapCount, tx.Meta(userID, other).Note, string(e.Status)})
 		}
-		resp = map[string]any{"user": u, "devices": tx.DevicesOf(userID), "connections": conns, "events": tx.EventsOf(userID), "outbreak": tx.GameHistory(userID)}
+		radar := map[string]any{"visible": false}
+		if p, ok := tx.Presence(userID); ok {
+			radar = map[string]any{"visible": true, "area": p.Geohash, "updated_at": p.UpdatedAt}
+		}
+		resp = map[string]any{"user": u, "devices": tx.DevicesOf(userID), "connections": conns, "events": tx.EventsOf(userID),
+			"outbreak": tx.GameHistory(userID), "radar": radar}
 		return nil
 	}); err != nil {
 		writeErr(w, err)

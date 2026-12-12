@@ -4,5 +4,5 @@ package web
 
 import "embed"
 
-//go:embed index.html demo.html style.css app.js demo.js phone.js protocol.js admin.html vendor
+//go:embed index.html demo.html style.css app.js demo.js phone.js protocol.js admin.html
 var FS embed.FS

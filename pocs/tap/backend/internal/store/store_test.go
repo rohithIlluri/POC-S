@@ -431,3 +431,62 @@ func TestGamePlayersAndOutbreaks(t *testing.T) {
 		}
 	})
 }
+
+func TestRadarPresenceAndPings(t *testing.T) {
+	st := storetest.New(t)
+	seedUsers(t, st, "usr_a", "usr_b", "usr_c")
+	tx(t, st, func(x store.Tx) {
+		x.PutPresence(store.Presence{UserID: "usr_a", DeviceID: "dev_a", Geohash: "9yzgez3k", Lat: 38.6247, Lon: -90.1848, UpdatedAt: t0})
+		x.PutPresence(store.Presence{UserID: "usr_b", DeviceID: "dev_b", Geohash: "9yzgez3m", Lat: 38.6249, Lon: -90.1846, UpdatedAt: t0})
+		x.PutPresence(store.Presence{UserID: "usr_c", DeviceID: "dev_c", Geohash: "9yzgez3k", Lat: 40.7, Lon: -74.0, UpdatedAt: t0})                        // far away
+		x.PutPresence(store.Presence{UserID: "usr_a", DeviceID: "dev_a", Geohash: "9yzgez3k", Lat: 38.6247, Lon: -90.1848, UpdatedAt: t0.Add(time.Second)}) // refresh
+		x.PutPing(store.Ping{From: "usr_a", To: "usr_b", DeviceID: "dev_a", CreatedAt: t0})
+		x.PutPing(store.Ping{From: "usr_c", To: "usr_b", DeviceID: "dev_c", CreatedAt: t0.Add(-time.Hour)})
+	})
+	tx(t, st, func(x store.Tx) {
+		near := x.PresenceNear(38.6, 38.7, -90.2, -90.1, t0)
+		if len(near) != 2 || near[0].UserID != "usr_a" || near[1].UserID != "usr_b" {
+			t.Fatalf("near = %+v", near)
+		}
+		if p, _ := x.Presence("usr_a"); !p.UpdatedAt.Equal(t0.Add(time.Second)) || p.DeviceID != "dev_a" {
+			t.Fatalf("presence = %+v", p)
+		}
+		if got := x.PresenceNear(38.6, 38.7, -90.2, -90.1, t0.Add(500*time.Millisecond)); len(got) != 1 {
+			t.Fatalf("only a is fresh: %+v", got)
+		}
+		if got := x.PingsTo("usr_b", t0.Add(-time.Minute)); len(got) != 1 || got[0].From != "usr_a" {
+			t.Fatalf("pings to b = %+v", got)
+		}
+		if got := x.PingsFrom("usr_a", t0.Add(-time.Minute)); len(got) != 1 {
+			t.Fatalf("pings from a = %+v", got)
+		}
+		p, ok := x.Ping("usr_a", "usr_b")
+		if !ok {
+			t.Fatal("ping a->b missing")
+		}
+		p.TapID = "tap_1"
+		x.PutPing(p)
+	})
+	tx(t, st, func(x store.Tx) {
+		if p, _ := x.Ping("usr_a", "usr_b"); p.TapID != "tap_1" {
+			t.Fatalf("tap id not saved: %+v", p)
+		}
+		x.PruneRadar(t0.Add(-time.Minute)) // drops c's old ping only
+		if _, ok := x.Ping("usr_c", "usr_b"); ok {
+			t.Fatal("old ping survived prune")
+		}
+		x.DeleteUser("usr_b")
+	})
+	tx(t, st, func(x store.Tx) {
+		if _, ok := x.Ping("usr_a", "usr_b"); ok {
+			t.Fatal("ping to a deleted user survived")
+		}
+		if _, ok := x.Presence("usr_b"); ok {
+			t.Fatal("deleted user's presence survived")
+		}
+		x.DeletePresence("usr_a")
+		if _, ok := x.Presence("usr_a"); ok {
+			t.Fatal("presence not deleted")
+		}
+	})
+}

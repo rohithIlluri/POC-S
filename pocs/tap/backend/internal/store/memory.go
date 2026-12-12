@@ -34,6 +34,8 @@ type Memory struct {
 	secrets  map[string]string
 	players  map[[2]string]GamePlayer // (user, week)
 	outbreak map[[2]string]time.Time  // (week, cell)
+	presence map[string]Presence
+	pings    map[[2]string]Ping // (from, to)
 }
 
 type session struct {
@@ -48,6 +50,7 @@ func NewMemory() *Memory {
 		taps: map[string]Tap{}, tapByKey: map[string]string{}, edges: map[[2]string]Edge{},
 		meta: map[[2]string]EdgeMeta{}, blocks: map[[2]string]bool{}, events: map[string]Event{},
 		rounds: map[[2]string]PropsRound{}, players: map[[2]string]GamePlayer{}, relays: map[string]Relay{}, secrets: map[string]string{}, outbreak: map[[2]string]time.Time{},
+		presence: map[string]Presence{}, pings: map[[2]string]Ping{},
 	}
 }
 
@@ -120,6 +123,12 @@ func (t *memTx) DeleteUser(id string) {
 	}
 	t.votes = slices.DeleteFunc(t.votes, func(v PropsVote) bool { return v.VoterID == id || v.PickedID == id })
 	t.attempts = slices.DeleteFunc(t.attempts, func(a Attempt) bool { return a.UserID == id })
+	delete(t.presence, id)
+	for k := range t.pings {
+		if k[0] == id || k[1] == id {
+			delete(t.pings, k)
+		}
+	}
 	for k, p := range t.players {
 		if k[0] == id {
 			delete(t.players, k)
@@ -133,6 +142,64 @@ func (t *memTx) DeleteUser(id string) {
 		}
 		p.Allies = slices.DeleteFunc(p.Allies, func(a string) bool { return a == id })
 		t.players[k] = p
+	}
+}
+
+func (t *memTx) PutPresence(p Presence) { t.presence[p.UserID] = p }
+
+func (t *memTx) Presence(userID string) (Presence, bool) { p, ok := t.presence[userID]; return p, ok }
+
+func (t *memTx) DeletePresence(userID string) { delete(t.presence, userID) }
+
+func (t *memTx) PresenceNear(minLat, maxLat, minLon, maxLon float64, since time.Time) []Presence {
+	var out []Presence
+	for _, p := range t.presence {
+		if !p.UpdatedAt.Before(since) && p.Lat >= minLat && p.Lat <= maxLat && p.Lon >= minLon && p.Lon <= maxLon {
+			out = append(out, p)
+		}
+	}
+	slices.SortFunc(out, func(a, b Presence) int { return strings.Compare(a.UserID, b.UserID) })
+	return out
+}
+
+func (t *memTx) PutPing(p Ping) { t.pings[[2]string{p.From, p.To}] = p }
+
+func (t *memTx) Ping(from, to string) (Ping, bool) {
+	p, ok := t.pings[[2]string{from, to}]
+	return p, ok
+}
+
+func (t *memTx) DeletePing(from, to string) { delete(t.pings, [2]string{from, to}) }
+
+func (t *memTx) pingsWhere(keep func(Ping) bool) []Ping {
+	var out []Ping
+	for _, p := range t.pings {
+		if keep(p) {
+			out = append(out, p)
+		}
+	}
+	slices.SortFunc(out, func(a, b Ping) int { return a.CreatedAt.Compare(b.CreatedAt) })
+	return out
+}
+
+func (t *memTx) PingsTo(userID string, since time.Time) []Ping {
+	return t.pingsWhere(func(p Ping) bool { return p.To == userID && !p.CreatedAt.Before(since) })
+}
+
+func (t *memTx) PingsFrom(userID string, since time.Time) []Ping {
+	return t.pingsWhere(func(p Ping) bool { return p.From == userID && !p.CreatedAt.Before(since) })
+}
+
+func (t *memTx) PruneRadar(before time.Time) {
+	for k, p := range t.presence {
+		if p.UpdatedAt.Before(before) {
+			delete(t.presence, k)
+		}
+	}
+	for k, p := range t.pings {
+		if p.CreatedAt.Before(before) {
+			delete(t.pings, k)
+		}
 	}
 }
 

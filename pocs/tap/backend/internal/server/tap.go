@@ -331,18 +331,39 @@ func (s *Server) checkPair(tx store.Tx, mine, partner store.PendingClaim, now ti
 	return nil
 }
 
-// commit writes the tap and the edge in one transaction; events are
-// assigned afterwards by the event worker. The receipt is signed before the
-// first write so a signing failure leaves no partial state.
+// commit writes a claimed tap and its edge in one transaction and spends
+// both nonces; events are assigned afterwards by the event worker. The
+// receipt is signed before the first write so a signing failure leaves no
+// partial state.
 func (s *Server) commit(tx store.Tx, mine, partner store.PendingClaim, now time.Time) (store.Tap, error) {
-	a, b := store.Pair(mine.UserID, partner.UserID)
-	devA, devB := mine.Claim.DeviceID, partner.Claim.DeviceID
-	if a != mine.UserID {
+	tp, err := s.commitTap(tx, mine.UserID, mine.Claim.DeviceID, partner.UserID, partner.Claim.DeviceID, mine.Claim.Geohash, mine.PairKey, now)
+	if err != nil {
+		return tp, err
+	}
+	for _, v := range []string{mine.Claim.Nonce, partner.Claim.Nonce} {
+		n, _ := tx.Nonce(v)
+		n.Used = true
+		tx.PutNonce(n)
+	}
+	tx.DeletePendingClaim(mine.PairKey, mine.Claim.DeviceID)
+	tx.DeletePendingClaim(mine.PairKey, partner.Claim.DeviceID)
+	return tp, nil
+}
+
+// commitTap writes a tap between two people and its edge, however the tap
+// was proven: by signed claims or by two radar pings.
+func (s *Server) commitTap(tx store.Tx, user1, dev1, user2, dev2, geohash, pairKey string, now time.Time) (store.Tap, error) {
+	a, b := store.Pair(user1, user2)
+	devA, devB := dev1, dev2
+	if a != user1 {
 		devA, devB = devB, devA
 	}
 	tp := store.Tap{
 		ID: newID("tap_"), UserA: a, UserB: b, DeviceA: devA, DeviceB: devB,
-		CreatedAt: now, Geohash: mine.Claim.Geohash, PairKey: mine.PairKey,
+		CreatedAt: now, Geohash: geohash, PairKey: pairKey,
+	}
+	if pairKey == "" {
+		tp.PairKey = "radar:" + tp.ID
 	}
 	tp.Receipt = protocol.Receipt{TapID: tp.ID, UserA: a, UserB: b, CreatedAt: now.UnixMilli(), Geohash: tp.Geohash, PairKey: tp.PairKey}
 	sig, err := protocol.Sign(s.cfg.ReceiptKey, tp.Receipt.Canonical())
@@ -350,12 +371,6 @@ func (s *Server) commit(tx store.Tx, mine, partner store.PendingClaim, now time.
 		return store.Tap{}, fail(500, "internal", "receipt signing failed")
 	}
 	tp.Signature = sig
-
-	for _, v := range []string{mine.Claim.Nonce, partner.Claim.Nonce} {
-		n, _ := tx.Nonce(v)
-		n.Used = true
-		tx.PutNonce(n)
-	}
 	tx.PutTap(tp)
 	e, ok := tx.Edge(a, b)
 	if !ok {
@@ -365,8 +380,6 @@ func (s *Server) commit(tx store.Tx, mine, partner store.PendingClaim, now time.
 	e.TapCount++
 	e.LastTapAt = now
 	tx.PutEdge(e)
-	tx.DeletePendingClaim(mine.PairKey, devA)
-	tx.DeletePendingClaim(mine.PairKey, devB)
 	return tp, nil
 }
 

@@ -21,7 +21,15 @@ Migrations in `backend/internal/store/migrations/` apply on start. The receipt-s
 
 `/` is Tap for one real phone. Sign-in is just a name: the browser makes a non-extractable device key, keeps it in IndexedDB, and that key is the account. No phone number, email or password is ever asked for or stored.
 
-Phones' browsers have no short-range radio, so a tap goes over a QR code. The Tap screen starts with two buttons. One person taps **Show my code** (a fresh nonce and ephemeral key every 12 s); the other taps **Scan their code**, or points their camera app at it. Both then sign the same claim the native apps sign over BLE, and the server checks nonces, clocks, and that the two phones' rough locations (geohash-7, about 150 m, only if location is on) are within 1.5 km. One phone with location on is enough.
+**Radar** is the home screen. Turn it on and you see people within about 100 m who have Tap open; they see you. Tap someone, and when they tap you back you're connected, exactly as if your phones had touched: the tap counts for Outbreak, events and Props.
+
+- Fair: you're on the radar only while yours is on screen, and you see others only while you're visible. Leaving the screen takes you off at once.
+- Private: presence is the centre of a geohash-8 cell (about 38 × 19 m); others see only "Right here" or "Nearby". Blocked people never see each other, and anyone can be blocked, not just connections.
+- Spam-proof: a tap needs a tap back within 5 minutes, both people must still be nearby, and one person can tap at most 40 people an hour.
+
+Browsers can't use Bluetooth to find each other, so the web radar uses location. The native apps will use Bluetooth LE for the same screens and API.
+
+Three tabs: Radar, People and Outbreak. Settings are behind your initial in the corner. Your Outbreak side colours the whole app.
 
 ### Deploy on Vercel
 
@@ -91,7 +99,9 @@ Retries are idempotent on the nonce pair, so a dropped response never makes a se
 | `POST /v1/devices` | Add another device key + attestation |
 | `GET /v1/status` | Whether this server keeps data across restarts |
 | `POST /v1/tap/nonce` | 20 s single-use nonce |
-| `POST /v1/tap/relay`, `GET /v1/tap/relay` | QR taps: the scanning phone posts its nonce and key; the showing phone long-polls for them |
+| `POST /v1/radar`, `DELETE /v1/radar` | Be on the radar (send your geohash-8, get who's nearby and new matches) / leave it |
+| `POST /v1/radar/tap`, `DELETE /v1/radar/tap/{id}` | Tap someone on the radar (connects when they tap back) / withdraw or turn down |
+| `POST /v1/tap/relay`, `GET /v1/tap/relay` | QR relay for claimed taps (kept for clients without a radio) |
 | `POST /v1/tap/claim` | Signed claim; waits for the partner, returns `matched` + receipt or `expired` |
 | `GET /v1/receipt-key` | Public key that signs receipts |
 | `GET /v1/people` | Connections grouped by event or month met |
@@ -152,7 +162,7 @@ Product and safety rules:
 | Metrics | Computed from Postgres rows on request (pilot scale) | BigQuery + Looker Studio |
 | Instances | Any number: relays, claims and secrets live in the database; a tap is played before its claim returns | Same |
 | Sign-up abuse | Per-device rate limits on taps | Per-IP limits at the gateway, real attestation |
-| Short-range radio | QR codes in the web app; simulated in the demo and `sim` package | BLE + ultrasonic, UWB in the native apps |
+| Finding people | Radar by location in the web app; radios simulated in the demo and `sim` package | Bluetooth LE radar in the native apps | BLE + ultrasonic, UWB in the native apps |
 | Outbreak | Real: weekly rounds, per-cell patient zero, bites/immunity/cures, sit-out, played by the event worker | Push notification when you're bitten or cured |
 | Props (tbh-style polls) | Real: curated prompts, real votes only, unlock at 5, removal/block/deletion honoured | Instagram Sharing to Stories + Snapchat Creative Kit in the apps |
 

@@ -1,12 +1,13 @@
-// Tap, the app: one phone, the one in your hand. Browsers have no
-// short-range radio, so a tap goes over a QR code: one phone shows a code,
-// the other scans it, and both sign the same handshake the native apps sign
-// over BLE. The server still checks nonces, clocks and that the phones are
-// in the same place.
-import { Phone, P, hooks, h, sleep, REASONS } from './phone.js';
+// Tap, the app. Open it and see who's here. Tap someone; when they tap you
+// back, you're connected. Your Outbreak side colours everything.
+//
+// Browsers can't use Bluetooth to find each other, so "nearby" comes from
+// location here: a geohash-8 cell (about 38 x 19 m), and others only ever
+// see "here" or "nearby". The native apps will use Bluetooth for the same
+// screens and the same API.
+import { Phone, P, hooks, h, initial, REASONS, SIDES } from './phone.js';
 
-const QR_REFRESH_MS = 12000; // well inside the server's 20 s nonce lifetime
-const QR_MEASURE = { distance: 20, transport: 'qr_ble' };
+const RADAR_EVERY_MS = 4000;
 const DB = { name: 'tap', store: 'session', key: 'me' };
 
 // ---- this phone's session, kept in IndexedDB ----
@@ -29,84 +30,15 @@ const loadSession = () => idb('readonly', (s) => s.get(DB.key)).catch(() => null
 const saveSession = (v) => idb('readwrite', (s) => s.put(v, DB.key));
 const clearSession = () => idb('readwrite', (s) => s.delete(DB.key));
 
-// ---- location ----
-// Only a geohash-7 cell (about 150 m) ever leaves the phone, and only inside
-// a signed tap claim.
-
-let here = '';
-let locationAsked = false;
-function locate({ prompt = false } = {}) {
-  if (!navigator.geolocation) return Promise.resolve('');
-  return new Promise((resolve) => {
-    const go = () => navigator.geolocation.getCurrentPosition(
-      (pos) => { here = P.geohash(pos.coords.latitude, pos.coords.longitude, 7); resolve(here); },
-      () => resolve(here),
-      { maximumAge: 60000, timeout: 8000 },
-    );
-    if (prompt) return go();
-    // Without a prompt, only read a location the person already allowed.
-    navigator.permissions?.query({ name: 'geolocation' })
-      .then((p) => (p.state === 'granted' ? go() : resolve(here)), () => resolve(here));
-  });
+// Matches already shown, so a reload doesn't celebrate them twice.
+const seen = new Set(JSON.parse(localStorage.getItem('tap.seen') || '[]'));
+function markSeen(id) {
+  seen.add(id);
+  localStorage.setItem('tap.seen', JSON.stringify([...seen].slice(-50)));
 }
 
-// ---- QR codes ----
-
-// A code is a link, so a phone's own camera app can open it too.
-const codeLink = (s) => `${location.origin}/#t=${s.nonce}.${s.eph}.${here}`;
-
-function parseCode(text) {
-  const m = /#t=([\w-]+)\.([\w-]+)\.([0-9b-hjkmnp-z]{7})?$/.exec(text || '');
-  return m && { nonce: m[1], eph: m[2], geohash: m[3] || '' };
-}
-
-function drawCode(canvas, text) {
-  const qr = window.qrcode(0, 'M');
-  qr.addData(text);
-  qr.make();
-  const n = qr.getModuleCount();
-  const quiet = 3;
-  canvas.width = canvas.height = (n + quiet * 2) * 8;
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.fillStyle = '#000';
-  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) ctx.fillRect((c + quiet) * 8, (r + quiet) * 8, 8, 8);
-}
-
-// The decoder is big, so it loads only when someone scans on a browser
-// without a built-in QR detector.
-let jsQRLoaded;
-function loadJsQR() {
-  jsQRLoaded ??= new Promise((resolve, reject) => {
-    document.head.append(h('script', { src: 'vendor/jsQR.js', onload: resolve, onerror: reject }));
-  });
-  return jsQRLoaded;
-}
-
-async function qrDetector() {
-  if ('BarcodeDetector' in window) {
-    try {
-      if ((await window.BarcodeDetector.getSupportedFormats()).includes('qr_code')) {
-        const d = new window.BarcodeDetector({ formats: ['qr_code'] });
-        return async (video) => (await d.detect(video))[0]?.rawValue;
-      }
-    } catch { /* fall through to jsQR */ }
-  }
-  await loadJsQR();
-  const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  return (video) => {
-    const scale = Math.min(1, 640 / video.videoWidth);
-    canvas.width = Math.round(video.videoWidth * scale);
-    canvas.height = Math.round(video.videoHeight * scale);
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    return window.jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' })?.data;
-  };
-}
-
-// ---- the phone ----
+REASONS.not_nearby = "They're not nearby anymore.";
+REASONS.radar_off = 'Your radar is off.';
 
 let persistent = true;
 let booted = false; // until the saved session loads, draw nothing rather than flash the sign-in screen
@@ -114,7 +46,7 @@ let booted = false; // until the saved session loads, draw nothing rather than f
 class AppPhone extends Phone {
   constructor(root) {
     super(root, 'Tap', { name: '' });
-    this.mode = 'home';
+    this.radar = { on: localStorage.getItem('tap.radar') === 'on', people: null, error: '' };
   }
 
   async restore() {
@@ -138,192 +70,213 @@ class AppPhone extends Phone {
     return saveSession({ token: this.token, user: this.user, deviceId: this.deviceId, privateKey: this.key.privateKey, publicKey: this.key.publicKey });
   }
 
-  render() {
-    this.stopTap();
-    if (booted) super.render();
+  // ---- frame ----
+
+  tabList() { return [['tap', 'Radar'], ['people', 'People'], ['play', 'Outbreak']]; }
+
+  statusBar() {
+    const bar = h('div', { class: 'status' }, h('span', { class: 'brand' }, 'Tap'));
+    if (this.user) {
+      bar.append(h('span', { class: 'status-right' },
+        h('span', { class: 'side' }, ...this.sideLabel()),
+        h('button', { class: 'me', 'aria-label': 'You and settings', onclick: () => { this.tab = 'you'; this.render(); } }, initial(this.user.display_name))));
+    }
+    return bar;
   }
 
-  stopTap() {
-    this.tapRun?.abort();
-    this.tapRun = null;
-    this.camera?.getTracks().forEach((t) => t.stop());
-    this.camera = null;
+  sideLabel() {
+    return this.side ? [h('i', { class: 'dot' }), SIDES[this.side]] : [];
+  }
+
+  render() {
+    if (!booted) return;
+    if (this.radarRun && (this.tab !== 'tap' || this.result || !this.radar.on)) {
+      if (!this.result) this.goInvisible(); // left the radar
+      this.stopRadar();
+    }
+    super.render();
   }
 
   renderOnboarding(screen) {
     super.renderOnboarding(screen);
+    screen.querySelector('.sub').textContent = 'The only social network where everyone you know, you met.';
     if (!persistent) screen.append(h('p', { class: 'small center' }, 'Preview server: accounts reset when it restarts.'));
   }
+
+  // ---- radar ----
 
   renderTap(screen) {
     if (this.result) {
       super.renderTap(screen);
-      screen.append(h('button', { class: 'go ghost', onclick: () => this.goTo('home') }, 'Done'));
+      screen.append(h('button', { class: 'go ghost', onclick: () => { this.result = null; this.render(); } }, 'Done'));
       return;
     }
-    if (this.mode === 'scan') return this.renderScan(screen);
-    if (this.mode === 'show') return this.renderShow(screen);
-    this.renderHome(screen);
+    if (!this.radar.on) return this.renderRadarOff(screen);
+    const list = h('div', { class: 'radar-list' });
+    screen.append(
+      h('div', { class: 'radar' }, h('div', { class: 'sweep' }), h('div', { class: 'radar-dot' })),
+      list,
+      h('p', { class: 'center' }, h('button', { class: 'link', onclick: () => this.setRadar(false) }, 'Turn off radar')),
+    );
+    this.radarList = list;
+    this.paintRadar();
+    this.startRadar();
   }
 
-  goTo(mode) {
-    Object.assign(this, { mode, result: null });
-    this.render();
-  }
-
-  // renderHome is the start of a tap: one of you shows a code, the other
-  // scans it. Nothing is on screen until someone picks.
-  renderHome(screen) {
-    const firstTime = !localStorage.getItem('tap.tapped');
+  renderRadarOff(screen) {
     screen.append(
       h('div', { class: 'home' },
-        h('h2', {}, 'Met someone?'),
-        h('p', { class: 'home-title' }, 'Tap phones.'),
-        firstTime && h('p', { class: 'sub' }, 'One of you shows a code, the other scans it. That\'s the whole thing.')),
-      h('button', { class: 'go', onclick: () => this.goTo('show') }, 'Show my code'),
-      h('button', { class: 'go ghost', onclick: () => this.goTo('scan') }, 'Scan their code'),
-      this.side && h('p', { class: 'move home-move' }, ...this.idleLine()),
-      this.locationLink(),
+        h('div', { class: 'radar idle' }, h('div', { class: 'radar-dot' })),
+        h('p', { class: 'home-title' }, "See who's here."),
+        h('p', { class: 'sub' }, 'Turn on your radar to see people nearby with Tap open. They see you too, only while your radar is on, and never where you are.')),
+      h('button', { class: 'go', onclick: () => this.setRadar(true) }, 'Turn on radar'),
+      this.radar.error && h('p', { class: 'center small' }, this.radar.error),
     );
   }
 
-  locationLink() {
-    if (here) return '';
-    return h('p', { class: 'center' }, h('button', {
-      class: 'link',
-      onclick: async (e) => {
-        locationAsked = true;
-        e.target.textContent = (await locate({ prompt: true })) ? 'Location on' : 'Location is off in your browser settings';
-      },
-    }, locationAsked ? 'Location is off' : 'Turn on location (rough area only)'));
-  }
-
-  // renderShow shows this phone's code and waits for someone to scan it.
-  renderShow(screen) {
-    const canvas = h('canvas', { class: 'qr', role: 'img', 'aria-label': 'Your tap code' });
-    const line = h('p', { class: 'center sub' }, 'Hold up your phone. They scan this.');
-    screen.append(
-      h('div', { class: 'qr-wrap' }, canvas),
-      line,
-      h('p', { class: 'center' }, h('button', { class: 'link', onclick: () => this.goTo('home') }, 'Cancel')),
-      this.locationLink(),
-    );
-    const run = new AbortController();
-    this.tapRun = run;
-    this.showLoop(canvas, line, run.signal).catch((e) => {
-      if (!run.signal.aborted) line.textContent = e.message;
-    });
-  }
-
-  async showLoop(canvas, line, signal) {
-    while (!signal.aborted) {
-      const mine = await this.startTap();
-      if (signal.aborted) return;
-      drawCode(canvas, codeLink(mine));
-      const until = Date.now() + QR_REFRESH_MS;
-      while (!signal.aborted && Date.now() < until) {
-        const res = await fetch(`/v1/tap/relay?nonce=${encodeURIComponent(mine.nonce)}`, {
-          headers: { Authorization: `Bearer ${this.token}` }, signal,
-        });
-        const got = await res.json();
-        if (!res.ok) throw new Error(got.error || 'Something went wrong.');
-        if (got.scanned) {
-          line.textContent = 'Scanned. Tapping…';
-          this.tapRun = null; // the tap is under way; a re-render must not cancel it
-          return this.finish(mine, { nonce: got.nonce, eph: got.eph_pub }, here || got.geohash);
-        }
-      }
-    }
-  }
-
-  // renderScan opens the camera and waits for a code.
-  renderScan(screen) {
-    const video = h('video', { class: 'cam', playsinline: true, muted: true, autoplay: true });
-    const line = h('p', { class: 'center sub' }, 'Point at their code.');
-    screen.append(
-      h('div', { class: 'qr-wrap' }, video),
-      line,
-      h('p', { class: 'center' }, h('button', { class: 'link', onclick: () => this.goTo('home') }, 'Cancel')),
-    );
-    const run = new AbortController();
-    this.tapRun = run;
-    this.scanLoop(video, line, run.signal).catch((e) => {
-      if (run.signal.aborted) return;
-      line.textContent = {
-        NotAllowedError: 'Camera access is off. Allow it in your browser settings.',
-        NotFoundError: 'No camera found on this device.',
-      }[e.name] || e.message;
-    });
-  }
-
-  async scanLoop(video, line, signal) {
-    if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser has no camera access.');
-    const [detect, stream] = await Promise.all([
-      qrDetector(),
-      navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false }),
-    ]);
-    if (signal.aborted) return stream.getTracks().forEach((t) => t.stop());
-    this.camera = stream;
-    video.srcObject = stream;
-    await video.play().catch(() => {});
-    while (!signal.aborted) {
-      await sleep(150);
-      if (video.readyState < 2) continue;
-      const code = parseCode(await Promise.resolve(detect(video)).catch(() => null));
-      if (!code) continue;
-      this.stopTap();
-      line.textContent = 'Got it. Tapping…';
-      return this.scanned(code);
-    }
-  }
-
-  // scanned does the scanning phone's half: send our nonce and key to the
-  // phone that showed the code, then sign.
-  async scanned(code) {
-    try {
-      const mine = await this.startTap();
-      await this.api('POST', '/v1/tap/relay', { to_nonce: code.nonce, nonce: mine.nonce, eph_pub: mine.eph, geohash: here });
-      await this.finish(mine, code, here || code.geohash);
-    } catch (e) {
-      await this.done({ status: 'error', code: e.code, message: e.message });
-    }
-  }
-
-  async finish(mine, peer, geohash) {
-    if (!geohash) return this.done({ status: 'error', code: 'no_location' });
-    let r;
-    try {
-      r = await this.api('POST', '/v1/tap/claim', await this.claim(mine, peer, { ...QR_MEASURE, geohash }));
-    } catch (e) {
-      r = { status: 'error', code: e.code, message: e.message };
-    }
-    if (r.status === 'expired') r.code = 'expired';
-    await this.done(r);
-  }
-
-  async done(r) {
-    this.stopTap();
-    Object.assign(this, { mode: 'home', result: r, tab: 'tap', open: null });
-    if (r.status === 'matched') {
-      localStorage.setItem('tap.tapped', '1');
-      this.buzz();
-      await this.refreshGame(r.receipt.tap_id).catch(() => {});
-    }
+  setRadar(on) {
+    localStorage.setItem('tap.radar', on ? 'on' : 'off');
+    Object.assign(this.radar, { on, people: null, error: '' });
+    if (!on) this.goInvisible();
     this.render();
+  }
+
+  startRadar() {
+    if (this.radarRun) return;
+    const run = { stop: false };
+    this.radarRun = run;
+    if (navigator.geolocation) {
+      run.watch = navigator.geolocation.watchPosition(
+        (pos) => {
+          this.here = P.geohash(pos.coords.latitude, pos.coords.longitude, 8);
+          if (!run.polled) this.pollRadar(run);
+        },
+        (err) => {
+          if (err.code === err.PERMISSION_DENIED) {
+            this.radar.error = 'Tap needs your location to find people nearby. Allow it in your browser settings, then turn the radar on again.';
+            this.setRadar(false);
+          }
+        },
+        { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 },
+      );
+    } else {
+      this.radar.error = "This browser can't share location.";
+      this.setRadar(false);
+      return;
+    }
+    run.timer = setInterval(() => this.pollRadar(run), RADAR_EVERY_MS);
+  }
+
+  stopRadar() {
+    const run = this.radarRun;
+    if (!run) return;
+    run.stop = true;
+    clearInterval(run.timer);
+    if (run.watch != null) navigator.geolocation.clearWatch(run.watch);
+    this.radarRun = null;
+  }
+
+  // goInvisible takes this phone off everyone's radar right away, rather
+  // than waiting for its presence to go stale.
+  goInvisible() {
+    if (!this.token) return;
+    fetch('/v1/radar', { method: 'DELETE', headers: { Authorization: `Bearer ${this.token}` }, keepalive: true }).catch(() => {});
+  }
+
+  async pollRadar(run) {
+    if (run.stop || !this.here || run.busy) return;
+    run.busy = run.polled = true;
+    try {
+      const v = await this.api('POST', '/v1/radar', { device_id: this.deviceId, geohash: this.here });
+      if (run.stop) return;
+      const fresh = (v.matches || []).find((m) => !seen.has(m.tap_id));
+      if (fresh) return this.matched({ status: 'matched', receipt: { tap_id: fresh.tap_id }, tap_count: fresh.tap_count, peer: fresh.peer });
+      this.radar.people = v.people || [];
+      this.paintRadar();
+    } catch (e) {
+      if (e.status === 401) return;
+      this.radar.people ??= [];
+      this.paintRadar(e.message);
+    } finally {
+      run.busy = false;
+    }
+  }
+
+  paintRadar(problem) {
+    const list = this.radarList;
+    if (!list?.isConnected) return;
+    const people = this.radar.people;
+    if (!people) return list.replaceChildren(h('p', { class: 'center sub' }, 'Looking around…'));
+    if (!people.length) {
+      return list.replaceChildren(
+        h('p', { class: 'center radar-empty' }, 'Nobody nearby yet.'),
+        h('p', { class: 'center small' }, problem || 'Anyone within about 100 m with Tap open shows up here.'),
+      );
+    }
+    list.replaceChildren(...people.map((p) => this.radarRow(p)));
+  }
+
+  radarRow(p) {
+    const meta = [p.near === 'here' ? 'Right here' : 'Nearby'];
+    if (p.tap_count) meta.push(`met ${p.tap_count === 1 ? 'once' : `${p.tap_count} times`}`);
+    if (p.state === 'received') meta.unshift('Tapped you');
+    let action;
+    if (p.state === 'received') {
+      action = h('span', { class: 'row-buttons' },
+        h('button', { class: 'pill', onclick: () => this.tapPerson(p) }, 'Tap back'),
+        h('button', { class: 'more-btn', 'aria-label': `Turn down ${p.display_name}`, onclick: () => this.untap(p) }, '✕'));
+    } else if (p.state === 'sent') {
+      action = h('button', { class: 'pill waiting', 'aria-label': `Cancel tap on ${p.display_name}`, onclick: () => this.untap(p) }, 'Waiting');
+    } else {
+      action = h('button', { class: 'pill', onclick: () => this.tapPerson(p) }, 'Tap');
+    }
+    return h('div', { class: `row${p.state === 'received' ? ' incoming' : ''}` },
+      h('div', { class: 'avatar', 'data-side': p.game || (p.tap_count ? 'human' : '') }, initial(p.display_name)),
+      h('div', { class: 'body' }, h('div', { class: 'name' }, p.display_name), h('div', { class: 'meta' }, meta.join(' · '))),
+      action);
+  }
+
+  async tapPerson(p) {
+    try {
+      const r = await this.api('POST', '/v1/radar/tap', { user_id: p.user_id, device_id: this.deviceId });
+      if (r.status === 'matched') return this.matched(r);
+      p.state = 'sent';
+      this.paintRadar();
+    } catch (e) {
+      if (e.code === 'not_nearby') this.radar.people = this.radar.people.filter((x) => x.user_id !== p.user_id);
+      this.paintRadar(REASONS[e.code] || e.message);
+    }
+  }
+
+  async untap(p) {
+    await this.api('DELETE', `/v1/radar/tap/${encodeURIComponent(p.user_id)}`).catch(() => {});
+    p.state = '';
+    this.paintRadar();
+  }
+
+  async matched(r) {
+    markSeen(r.receipt.tap_id);
+    this.stopRadar();
+    this.radar.people = null; // stale now: redraw from the next refresh
+    Object.assign(this, { result: r, tab: 'tap', open: null });
+    this.buzz();
+    await this.refreshGame(r.receipt.tap_id).catch(() => {});
+    this.render();
+  }
+
+  // ---- other tabs ----
+
+  // Outbreak is the whole Play tab now.
+  async renderPlay(screen) {
+    await this.refreshGame();
+    screen.append(this.renderOutbreak(this.game));
   }
 
   async renderYou(screen) {
     await super.renderYou(screen);
-    screen.append(
-      h('p', { class: 'small' }, 'Your account lives in this browser on this phone. Clearing site data signs you out for good.'),
-      h('p', { class: 'small' }, h('a', { href: '/demo.html' }, 'Try the two-phone demo')),
-    );
+    screen.append(h('p', { class: 'small' }, 'Your account lives in this browser on this phone. Clearing site data signs you out for good.'));
   }
 }
-
-REASONS.no_location = 'One of you needs location on to tap.';
-REASONS.code_expired = 'That code expired. Ask them to show it again.';
-REASONS.code_used = 'Someone else scanned that code first.';
 
 // ---- boot ----
 
@@ -335,33 +288,20 @@ hooks.changed = async (p) => {
 };
 
 (async () => {
-  const code = parseCode(location.hash);
-  if (code) history.replaceState(null, '', location.pathname);
-  const [status] = await Promise.all([
-    fetch('/v1/status').then((r) => r.json()).catch(() => ({ persistent: true })),
-    locate(),
-  ]);
+  const status = await fetch('/v1/status').then((r) => r.json()).catch(() => ({ persistent: true }));
   persistent = status.persistent;
-  const signedIn = await phone.restore().catch(() => false);
+  await phone.restore().catch(() => false);
   booted = true;
   phone.render();
-  if (code && signedIn) await openCode(code);
 })();
 
-// A code opened from the phone's own camera app: finish the tap here. If
-// the app was already open, only the hash changes.
-async function openCode(code) {
-  phone.stopTap();
-  await phone.scanned(code);
-}
-window.addEventListener('hashchange', () => {
-  const code = parseCode(location.hash);
-  if (!code) return;
-  history.replaceState(null, '', location.pathname);
-  if (booted && phone.ready) openCode(code);
-});
-
+// You're on the radar only while it's on screen.
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) phone.stopTap();
-  else if (phone.ready && phone.tab === 'tap' && !phone.result) phone.render();
+  if (document.hidden) {
+    phone.stopRadar();
+    if (phone.radar.on) phone.goInvisible();
+  } else if (phone.ready && phone.tab === 'tap' && !phone.result) {
+    phone.render();
+  }
 });
+window.addEventListener('pagehide', () => phone.radar.on && phone.goInvisible());

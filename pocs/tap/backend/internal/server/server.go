@@ -31,6 +31,10 @@ type Config struct {
 	MaxDistanceCM        map[protocol.Transport]int
 	MaxApartM            float64 // the two phones' reported cells may be at most this far apart (GPS is coarse indoors)
 	TapsPerDevicePerHour int
+	RadarM               float64       // how far the radar reaches
+	RadarFresh           time.Duration // presence older than this is off the radar
+	PingTTL              time.Duration // a radar tap waits this long to be tapped back
+	PingsPerHour         int           // distinct people one person may tap on the radar in an hour
 	SessionTTL           time.Duration
 	EventMinTaps         int // taps nearby within EventWindow that form an event
 	EventWindow          time.Duration
@@ -67,6 +71,10 @@ func DefaultConfig() (Config, error) {
 		},
 		MaxApartM:            1500,
 		TapsPerDevicePerHour: 60,
+		RadarM:               100,
+		RadarFresh:           30 * time.Second,
+		PingTTL:              5 * time.Minute,
+		PingsPerHour:         40,
 		SessionTTL:           5 * 365 * 24 * time.Hour, // the device key is the account; see identity.go
 		EventMinTaps:         5,
 		EventWindow:          time.Hour,
@@ -137,6 +145,10 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("POST /v1/tap/nonce", s.authed(s.handleNonce))
 	s.mux.HandleFunc("POST /v1/tap/claim", s.authed(s.handleClaim))
+	s.mux.HandleFunc("POST /v1/radar", s.authed(s.handleRadar))
+	s.mux.HandleFunc("DELETE /v1/radar", s.authed(s.handleRadarOff))
+	s.mux.HandleFunc("POST /v1/radar/tap", s.authed(s.handleRadarTap))
+	s.mux.HandleFunc("DELETE /v1/radar/tap/{id}", s.authed(s.handleRadarUntap))
 	s.mux.HandleFunc("POST /v1/tap/relay", s.authed(s.handleRelayPost))
 	s.mux.HandleFunc("GET /v1/tap/relay", s.authed(s.handleRelayGet))
 
