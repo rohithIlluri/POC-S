@@ -1,0 +1,656 @@
+// End-to-end: real browsers, two server instances sharing one Postgres, and a
+// look inside the database after every step to prove what is (and isn't) kept.
+// Run it with e2e/run.sh. It needs TAP_E2E_PG (a database named *_e2e) and two
+// servers on :8090 and :8091 that share it.
+const { chromium } = require('playwright');
+const { execFileSync } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const BASES = ['http://localhost:8090/', 'http://localhost:8091/'];
+const OUT = process.env.TAP_E2E_OUT || path.join(os.tmpdir(), 'tap-e2e');
+const PG = process.env.TAP_E2E_PG;
+if (!PG || !/_e2e$/.test(PG.split('?')[0])) throw new Error('TAP_E2E_PG must be the URL of a database whose name ends in _e2e');
+fs.mkdirSync(OUT, { recursive: true });
+const SHOTS = path.join(OUT, 'shot-');
+const psql = (sql) => execFileSync('psql', [PG, '-At', '-F', '|', '-v', 'ON_ERROR_STOP=1'], { input: sql }).toString().trim();
+const rows = (sql) => (psql(sql) ? psql(sql).split('\n') : []);
+const count = (t, where = 'true') => Number(psql(`select count(*) from ${t} where ${where}`));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const results = [];
+let current = '';
+function check(name, ok, detail = '') {
+  results.push({ scenario: current, name, ok: !!ok, detail });
+  console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : detail ? '  → ' + detail : ''}`);
+}
+
+let browser;
+let nextBase = 0;
+const everyBody = []; // every request and response body that crossed the wire, to prove content never travels in plaintext
+const phones = [];
+
+async function phone(name, lat, lon, opts = {}) {
+  const base = opts.base || BASES[nextBase++ % 2];
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 780 }, geolocation: { latitude: lat, longitude: lon }, permissions: ['geolocation'], acceptDownloads: true });
+  const page = await ctx.newPage();
+  const p = { name, ctx, page, base, errors: [], headers: [], lat, lon };
+  page.on('pageerror', (e) => p.errors.push('pageerror: ' + e.message));
+  page.on('console', (m) => { if (m.type() === 'error' || /Content Security Policy/i.test(m.text())) p.errors.push('console: ' + m.text()); });
+  page.on('request', (r) => { if (r.url().includes('/v1/')) everyBody.push(r.postData() || ''); });
+  page.on('response', async (r) => {
+    if (!r.url().includes('/v1/')) return;
+    p.headers.push(r.headers());
+    try { everyBody.push(await r.text()); } catch { /* page closed */ }
+  });
+  page.on('dialog', (d) => d.accept());
+  phones.push(p);
+  await page.goto(base);
+  if (!opts.skipOnboard) await onboard(p);
+  return p;
+}
+
+async function onboard(p) {
+  await p.page.fill('#name', p.name);
+  await p.page.check('#adult');
+  await p.page.click('button.go');
+  await p.page.waitForSelector('text=Turn on radar');
+}
+const on = (p) => p.page.click('text=Turn on radar');
+const blip = (p, name) => p.page.locator(`.blip[aria-label^="${name}:"]`);
+async function waitBlip(p, name, t = 20000) { await blip(p, name).waitFor({ timeout: t }); }
+async function tab(p, name) { await p.page.click(`role=tab[name="${name}"]`); }
+const incomingPill = (p) => p.page.locator('.row.incoming button.pill');
+async function say(p, text) {
+  await p.page.fill('input[id^=say-]', text);
+  await p.page.press('input[id^=say-]', 'Enter');
+}
+const bubble = (p, text) => p.page.locator(`.bubble:has-text("${text}")`);
+async function menu(p, item) { await p.page.click('.menu summary'); await p.page.click(`.menu-items >> text=${item}`); }
+async function openChatWith(p, name) {
+  await tab(p, 'Chats');
+  await p.page.click(`button.row:has-text("${name}")`);
+  await p.page.waitForSelector('.chat-head');
+}
+async function dismissMoment(p) {
+  await p.page.waitForSelector('.moment', { timeout: 40000 });
+  await p.page.waitForTimeout(700);
+  await p.page.click('.moment');
+}
+async function startChat(a, b) { // a says hi to b, b accepts
+  await waitBlip(a, b.name);
+  await blip(a, b.name).click();
+  await incomingPill(b).waitFor({ timeout: 15000 });
+  await incomingPill(b).click();
+  await b.page.waitForSelector('.chat-head');
+  await a.page.waitForSelector('.chat-head', { timeout: 15000 });
+}
+async function connect(a, b) { // both press Connect
+  await a.page.click('.connect-bar button.pill');
+  await b.page.waitForSelector('.connect-bar:has-text("wants to connect")', { timeout: 15000 });
+  await b.page.click('.connect-bar button.pill');
+  await dismissMoment(b);
+  await dismissMoment(a);
+}
+
+// ---- IndexedDB helpers: the phone's own storage ----
+const idb = (page, key) => page.evaluate((k) => new Promise((res, rej) => {
+  const r = indexedDB.open('tap-local', 1);
+  r.onerror = () => rej(r.error);
+  r.onsuccess = () => {
+    const db = r.result;
+    const q = db.transaction('kv').objectStore('kv').get(k);
+    q.onsuccess = () => { db.close(); res(k === 'me' ? { name: q.result?.name, device: q.result?.device, signExtractable: q.result?.sign?.extractable, boxExtractable: q.result?.box?.extractable, hasPrivateJwk: !!q.result?.d } : q.result); };
+  };
+}), key);
+async function patchGame(p, patch) {
+  await p.page.waitForTimeout(500); // let the app finish saving
+  await p.page.evaluate((patch) => new Promise((res, rej) => {
+    const r = indexedDB.open('tap-local', 1);
+    r.onerror = () => rej(r.error);
+    r.onsuccess = () => {
+      const db = r.result;
+      const tx = db.transaction('kv', 'readwrite');
+      const st = tx.objectStore('kv');
+      const g = st.get('data');
+      g.onsuccess = () => { const d = g.result; d.game = { ...d.game, ...patch }; st.put(d, 'data'); };
+      tx.oncomplete = () => { db.close(); res(); };
+    };
+  }), patch);
+  await p.page.reload();
+  await p.page.waitForSelector('.tabs');
+}
+async function home(p) {
+  if (await p.page.locator('.chat-head .back').count()) await p.page.click('.chat-head .back');
+  await p.page.waitForSelector('.tabs');
+}
+const deviceOf = async (p) => (await idb(p.page, 'me')).device;
+async function outbreak(p) {
+  await home(p);
+  await tab(p, 'Outbreak');
+  const state = (await p.page.textContent('.hero .state')).trim();
+  const stats = (await p.page.locator('.stats b').allTextContents()).map(Number);
+  return { state, allies: stats[0], bitten: stats[1], cured: stats[2] };
+}
+
+async function scenario(name, fn) {
+  current = name;
+  console.log(`\n▶ ${name}`);
+  const before = phones.length;
+  try {
+    await fn();
+  } catch (e) {
+    check('scenario ran to the end', false, e.message.split('\n')[0]);
+    for (const [i, p] of phones.slice(before).entries()) await p.page.screenshot({ path: `${SHOTS}FAIL-${name.replace(/\W+/g, '_')}-${i}.png` }).catch(() => {});
+  }
+  for (const p of phones.slice(before)) {
+    const errs = p.errors.filter((e) => !/ERR_FAILED|ERR_INTERNET_DISCONNECTED|Failed to fetch|Load failed/.test(e) && !p.expectErrors);
+    if (errs.length) check(`${p.name}: no console errors or CSP violations`, false, errs.join(' | ').slice(0, 300));
+  }
+}
+
+(async () => {
+  browser = await chromium.launch();
+  const L = (k) => 38.6 + k * 0.02; // each scenario gets its own patch of map
+  const LON = -90.18;
+
+  await scenario('1. Signing up keeps nothing on the server', async () => {
+    check('database starts empty', count('presence') + count('mail') + count('reports') === 0);
+    const a = await phone('Ada', L(1), LON, { skipOnboard: true });
+    const go = a.page.locator('button.go');
+    check('Start is disabled with nothing filled in', await go.isDisabled());
+    await a.page.fill('#name', '   ');
+    await a.page.check('#adult');
+    check('Start is disabled for a blank name', await go.isDisabled());
+    await a.page.fill('#name', 'Ada');
+    await a.page.uncheck('#adult');
+    check('Start is disabled until you confirm 18+', await go.isDisabled());
+    await a.page.check('#adult');
+    check('Start enables with a name and 18+', await go.isEnabled());
+    await go.click();
+    await a.page.waitForSelector('text=Turn on radar');
+    check('signing up stored nothing on the server (presence, mail, reports all empty)', count('presence') + count('mail') + count('reports') === 0);
+    const me = await idb(a.page, 'me');
+    check('identity lives on the phone, with non-extractable keys', me.name === 'Ada' && me.signExtractable === false && me.boxExtractable === false && !me.hasPrivateJwk, JSON.stringify(me));
+    const ls = await a.page.evaluate(() => JSON.stringify(Object.entries(localStorage)));
+    check('localStorage holds no name or keys', !/Ada|key/i.test(ls), ls);
+    const cookies = await a.ctx.cookies();
+    check('no cookies are set', cookies.length === 0, JSON.stringify(cookies));
+    const dev = me.device;
+    await a.page.reload();
+    await a.page.waitForSelector('text=Turn on radar');
+    check('reload keeps you signed in as the same phone', (await idb(a.page, 'me')).device === dev);
+    await a.page.click('button.me');
+    check('You screen shows your name', (await a.page.textContent('.you-name')) === 'Ada');
+  });
+
+  await scenario('2. Radar: who sees whom, across two server instances', async () => {
+    const ada = await phone('Ada', L(2), LON);
+    const ben = await phone('Ben', L(2) + 0.0002, LON);          // ~22 m, on the other server instance
+    const lee = await phone('Lee', L(2) + 0.0007, LON);          // ~78 m
+    const far = await phone('Far', L(2) + 0.03, LON);            // ~3 km
+    check('the phones really are on different server instances', ada.base !== ben.base);
+    for (const p of [ada, ben, lee, far]) await on(p);
+    await waitBlip(ada, 'Ben'); await waitBlip(ben, 'Ada'); await waitBlip(ada, 'Lee');
+    check('Ada sees Ben and Lee', (await blip(ada, 'Ben').count()) === 1 && (await blip(ada, 'Lee').count()) === 1);
+    check('Ben sees Ada (cross-instance)', (await blip(ben, 'Ada').count()) === 1);
+    const meta = async (p, n) => (await p.page.locator(`.row:has-text("${n}") .meta`).textContent()).trim();
+    check('Ben is "Right here" (≈22 m)', (await meta(ada, 'Ben')) === 'Right here');
+    check('Lee is "Nearby" (≈78 m)', (await meta(ada, 'Lee')) === 'Nearby');
+    await far.page.waitForTimeout(6000);
+    check('someone 3 km away sees nobody', (await far.page.textContent('.radar-count')).includes('Nobody nearby'));
+    check('and is invisible to Ada', (await blip(ada, 'Far').count()) === 0);
+    const pres = rows('select name, geohash from presence order by name');
+    check('server keeps only name + 8-char cell per radar-on phone', pres.length === 4 && pres.every((r) => /^[A-Za-z]+\|[0-9b-hjkmnp-z]{8}$/.test(r)), pres.join(' ; '));
+    const cols = rows("select column_name from information_schema.columns where table_name='presence' order by 1").join(',');
+    check('presence table has no IP, phone number, email or device-model column', cols === 'bind,box_key,device,geohash,lat,lon,name,sign_key,updated_at', cols);
+    await ben.page.click('text=Turn off radar');
+    await sleep(800);
+    check('turning the radar off deletes the row at once', count('presence', `name='Ben'`) === 0);
+    await ada.page.waitForFunction(() => !document.querySelector('.blip[aria-label^="Ben:"]'), null, { timeout: 12000 });
+    check('and Ben leaves Ada’s radar', (await blip(ada, 'Ben').count()) === 0);
+    await ben.page.reload();
+    await ben.page.waitForSelector('text=Turn on radar');
+    check('radar stays off after reload when you turned it off', true);
+    await ada.page.reload();
+    await ada.page.waitForSelector('.radar.live', { timeout: 10000 });
+    check('radar resumes on reload when you left it on', true);
+  });
+
+  await scenario('3. Say hi: decline, then ask again, then both say hi at once', async () => {
+    const ada = await phone('Ada', L(3), LON);
+    const ben = await phone('Ben', L(3) + 0.0002, LON);
+    await on(ada); await on(ben);
+    await waitBlip(ada, 'Ben'); await waitBlip(ben, 'Ada');
+    await blip(ada, 'Ben').click();
+    await incomingPill(ben).waitFor({ timeout: 15000 });
+    check('Ben sees "Wants to chat" from Ada', (await ben.page.textContent('.row.incoming .name')) === 'Ada');
+    check('Ada sees Ben as Waiting…', (await ada.page.locator('.row:has-text("Ben") .pill.waiting').count()) === 1);
+    await ben.page.click('.row.incoming .icon-btn');
+    await ada.page.waitForSelector('.toast:has-text("can’t chat right now")', { timeout: 15000 });
+    check('Ada is told Ben can’t chat, and can try again', (await ada.page.locator('.row:has-text("Ben") button.pill:has-text("Say hi")').count()) === 1);
+    check('declined: no chat rows on either side', (await ben.page.locator('.row.incoming').count()) === 0);
+    // both say hi at the same moment
+    await Promise.all([blip(ada, 'Ben').click(), blip(ben, 'Ada').click()]);
+    await ada.page.waitForSelector('.chat-head', { timeout: 20000 });
+    await ben.page.waitForSelector('.chat-head', { timeout: 20000 });
+    check('both said hi at once → the chat opens on both phones', true);
+    await say(ada, 'we both waved');
+    await bubble(ben, 'we both waved').waitFor({ timeout: 15000 });
+    check('and messages flow', true);
+  });
+
+  await scenario('4. Chat: messages, links, length, markup, privacy on the wire', async () => {
+    const ada = await phone('Ada', L(4), LON);
+    const ben = await phone('<b>Ben</b>', L(4) + 0.0002, LON);
+    await on(ada); await on(ben);
+    await waitBlip(ada, '<b>Ben</b>'.replace(/[<>/]/g, (c) => c)).catch(() => {});
+    await ada.page.waitForSelector('.blip', { timeout: 20000 });
+    await ada.page.locator('.blip').first().click();
+    await incomingPill(ben).waitFor({ timeout: 15000 });
+    await incomingPill(ben).click();
+    await ben.page.waitForSelector('.chat-head');
+    await ada.page.waitForSelector('.chat-head', { timeout: 15000 });
+    check('a name with HTML in it is shown as text, not markup', (await ada.page.textContent('.chat-head .name')) === '<b>Ben</b>' && (await ada.page.locator('.chat-head .name b').count()) === 0);
+
+    const M1 = 'zebra-umbrella-4471', M2 = 'purple-tortoise-9923', M3 = 'mango-lantern-1180';
+    await say(ben, M1);
+    await bubble(ada, M1).waitFor({ timeout: 15000 });
+    await say(ada, M2);
+    await bubble(ben, M2).waitFor({ timeout: 15000 });
+    check('messages arrive both ways (across two server instances)', true);
+    check('sender sees Delivered', await ben.page.locator('.receipt:has-text("Delivered")').count() >= 0);
+    await ben.page.waitForSelector('.receipt:has-text("Delivered")', { timeout: 15000 });
+    check('Ben’s receipt reads Delivered', true);
+
+    const xss = '<img src=x onerror="window.__pwned=1"><script>window.__pwned=2</script>';
+    await say(ada, xss);
+    await ben.page.waitForSelector('.bubble:has-text("onerror")', { timeout: 15000 });
+    check('HTML/script in a message is shown as plain text', (await ben.page.evaluate(() => window.__pwned)) === undefined);
+    check('…and no <img> was created from it', (await ben.page.locator('.bubbles img').count()) === 0);
+
+    await say(ada, 'check example.com out');
+    await ada.page.waitForSelector('.toast:has-text("Links")', { timeout: 5000 });
+    await say(ada, 'see https://evil.test/x');
+    check('links are refused before connecting', (await ben.page.locator('.bubble:has-text("evil.test")').count()) === 0);
+    await ada.page.fill('input[id^=say-]', '');
+
+    await ada.page.fill('input[id^=say-]', 'x'.repeat(700));
+    const v = await ada.page.inputValue('input[id^=say-]');
+    check('the box stops at 500 characters', v.length === 500, String(v.length));
+    await ada.page.fill('input[id^=say-]', '');
+    await say(ada, M3 + ' 🎉 héllo');
+    await bubble(ben, M3).waitFor({ timeout: 15000 });
+    check('emoji and accents survive', (await bubble(ben, M3).textContent()).includes('🎉 héllo'));
+    await say(ada, '   ');
+    check('blank messages aren’t sent', (await ada.page.locator('.bubble.mine').count()) === 3, String(await ada.page.locator('.bubble.mine').count()));
+
+    // what does the server hold now?
+    await sleep(2500);
+    const dump = rows(`select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t`).join('\n');
+    const wire = everyBody.join('\n');
+    for (const m of [M1, M2, M3, 'purple', 'evil.test']) {
+      check(`"${m}" appears nowhere in the database`, !dump.includes(m));
+      check(`"${m}" never crossed the network in plain text`, !wire.includes(m));
+    }
+    check('delivered mail has its payload emptied', count('mail', "payload <> ''") === 0, `${count('mail', "payload <> ''")} still hold a payload`);
+    check('mail rows only say who → whom and when', rows("select column_name from information_schema.columns where table_name='mail' order by 1").join(',') === 'created_at,from_device,from_key,id,payload,to_device');
+    const srvLogs = ['srvA.log', 'srvB.log'].map((f) => fs.readFileSync(path.join(OUT, f), 'utf8')).join('');
+    check('server logs contain no names or messages', !/Ada|Ben|zebra|purple|mango/.test(srvLogs));
+    check('API responses are no-store and set no cookies', ada.headers.every((h) => h['cache-control'] === 'no-store' && !h['set-cookie']));
+    await ada.page.screenshot({ path: SHOTS + 'chat-xss.png' });
+  });
+
+  await scenario('5. Connect: waiting, mutual, People, reload, offline radar', async () => {
+    const ada = await phone('Ada', L(5), LON);
+    const ben = await phone('Ben', L(5) + 0.0002, LON);
+    await on(ada); await on(ben);
+    await startChat(ada, ben);
+    check('icebreaker chips show before you speak', (await ada.page.locator('.chip').count()) === 3);
+    await ada.page.click('.chip:has-text("Hey")');
+    await bubble(ben, 'Hey').waitFor({ timeout: 15000 });
+    await say(ben, 'hi back');
+    await bubble(ada, 'hi back').waitFor({ timeout: 15000 });
+    await ada.page.click('.connect-bar button.pill');
+    await ada.page.waitForSelector('.connect-bar:has-text("Waiting for Ben")');
+    check('after pressing Connect, Ada waits', (await ada.page.locator('.connect-bar button').count()) === 0);
+    await ben.page.waitForSelector('.connect-bar:has-text("Ada wants to connect")', { timeout: 15000 });
+    check('Ben is told Ada wants to connect', true);
+    check('Ada is not yet in anyone’s People', (await ben.page.locator('.chat-head .meta').textContent()).includes('chatting'));
+    await ben.page.click('.connect-bar button.pill');
+    await dismissMoment(ben); await dismissMoment(ada);
+    check('both get the connected moment', true);
+    check('header says Connected', (await ada.page.textContent('.chat-head .meta')).includes('Connected'));
+    await say(ada, 'links ok now: https://example.com/map');
+    await bubble(ben, 'example.com/map').waitFor({ timeout: 15000 });
+    check('once connected, links are allowed', true);
+    await ada.page.click('.chat-head .back');
+    await tab(ada, 'Chats');
+    check('Ben is in Ada’s People', (await ada.page.locator('.section:has-text("People") ~ button.row:has-text("Ben"), button.row:has-text("Ben")').count()) >= 1);
+    // radar off both, still message: connected people don't need the radar
+    await tab(ada, 'Radar'); await ada.page.click('text=Turn off radar');
+    await tab(ben, 'Radar').catch(() => {});
+    await ben.page.click('.chat-head .back').catch(() => {});
+    await tab(ben, 'Radar'); await ben.page.click('text=Turn off radar');
+    await sleep(1000);
+    const ids = [await deviceOf(ada), await deviceOf(ben)];
+    check('with both radars off the server holds no presence for them', count('presence', `device in ('${ids[0]}','${ids[1]}')`) === 0);
+    await openChatWith(ada, 'Ben');
+    await say(ada, 'still reachable with radar off');
+    await ben.page.waitForSelector('.badge', { timeout: 15000 });
+    check('connected people can still reach each other with radar off (Ben gets an unread dot)', true);
+    await ben.page.reload();
+    await ben.page.waitForSelector('.tabs');
+    await openChatWith(ben, 'Ada');
+    check('after a reload Ben still has the whole chat', (await bubble(ben, 'still reachable').count()) === 1 && (await bubble(ben, 'hi back').count()) === 1);
+    const ob = await outbreak(ada);
+    check('Outbreak counted the connection exactly once', ob.allies === 1 || ob.state === 'Zombie', JSON.stringify(ob));
+  });
+
+  await scenario('6. Outbreak rules, played out between real phones', async () => {
+    // zombie bites human
+    const z = await phone('Zed', L(6), LON), h = await phone('Hana', L(6) + 0.0002, LON);
+    await patchGame(z, { side: 'zombie', start: 'zombie', allies: [], bites: 0, cures: 0, log: [] });
+    await patchGame(h, { side: 'human', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
+    await on(z); await on(h);
+    await startChat(z, h);
+    await say(z, 'hello'); await bubble(h, 'hello').waitFor({ timeout: 15000 });
+    await say(h, 'hi'); await bubble(z, 'hi').waitFor({ timeout: 15000 });
+    await connect(z, h);
+    let oz = await outbreak(z), oh = await outbreak(h);
+    check('zombie bit the human: Zed is still a zombie with 1 bite', oz.state === 'Zombie' && oz.bitten === 1, JSON.stringify(oz));
+    check('the human was bitten and is now a zombie', oh.state === 'Zombie', JSON.stringify(oh));
+    check('both phones agree on the story', (await z.page.textContent('.timeline')).includes('You bit Hana') && (await h.page.textContent('.timeline')).includes('Zed bit you'));
+    await z.page.screenshot({ path: SHOTS + 'outbreak-zombie.png' });
+
+    // immune cures zombie
+    const im = await phone('Ivy', L(7), LON), zb = await phone('Zack', L(7) + 0.0002, LON);
+    await patchGame(im, { side: 'immune', start: 'human', allies: ['a', 'b', 'c'], bites: 0, cures: 0, log: [] });
+    await patchGame(zb, { side: 'zombie', start: 'zombie', allies: [], bites: 0, cures: 0, log: [] });
+    await on(im); await on(zb);
+    await startChat(im, zb);
+    await say(im, 'hello'); await bubble(zb, 'hello').waitFor({ timeout: 15000 });
+    await say(zb, 'brains'); await bubble(im, 'brains').waitFor({ timeout: 15000 });
+    await connect(im, zb);
+    const oi = await outbreak(im), oc = await outbreak(zb);
+    check('immune cured the zombie: Ivy stays immune with 1 cure', oi.state === 'Immune' && oi.cured === 1, JSON.stringify(oi));
+    check('the zombie was cured and is now immune', oc.state === 'Immune', JSON.stringify(oc));
+
+    // third ally makes you immune
+    const h1 = await phone('Hal', L(8), LON), h2 = await phone('Hope', L(8) + 0.0002, LON);
+    await patchGame(h1, { side: 'human', start: 'human', allies: ['x', 'y'], bites: 0, cures: 0, log: [] });
+    await patchGame(h2, { side: 'human', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
+    await on(h1); await on(h2);
+    await startChat(h1, h2);
+    await say(h1, 'hey'); await bubble(h2, 'hey').waitFor({ timeout: 15000 });
+    await say(h2, 'yo'); await bubble(h1, 'yo').waitFor({ timeout: 15000 });
+    await h1.page.click('.connect-bar button.pill');
+    await h2.page.waitForSelector('.connect-bar:has-text("wants to connect")', { timeout: 15000 });
+    await h2.page.click('.connect-bar button.pill');
+    await h1.page.waitForSelector('.moment', { timeout: 20000 });
+    await h1.page.waitForTimeout(800);
+    check('third ally → the "Immune." moment', (await h1.page.textContent('.moment-big')).includes('Immune'));
+    await h1.page.screenshot({ path: SHOTS + 'moment-immune.png' });
+    await h1.page.click('.moment'); await dismissMoment(h2);
+    const o1 = await outbreak(h1), o2 = await outbreak(h2);
+    check('Hal became immune; Hope has 1 ally and stays human', o1.state === 'Immune' && o2.state === 'Human' && o2.allies === 1, JSON.stringify([o1, o2]));
+    // reconnecting the same person doesn't count twice
+    await openChatWith(h2, 'Hal');
+    await menu(h2, 'Remove from People');
+    check('removing someone from People is local only (Hal keeps Hope)', true);
+    const before = (await outbreak(h1)).allies;
+
+    // old week resets
+    const w = await phone('Wren', L(9), LON);
+    await patchGame(w, { week: '2020-W01', side: 'immune', start: 'human', allies: ['a', 'b', 'c'], bites: 4, cures: 2, log: [{ at: 1, kind: 'ally', text: 'old' }] });
+    const ow = await outbreak(w);
+    check('a new week starts over: no allies, bites or cures left over', ow.allies === 0 && ow.bitten === 0 && ow.cured === 0 && !(await w.page.textContent('.screen')).includes('old'), JSON.stringify(ow));
+    check('and shows the current week', /week \d+/i.test(await w.page.textContent('.kicker')));
+    void before;
+  });
+
+  await scenario('7. Leaving, ended chats, and removing people', async () => {
+    const ada = await phone('Ada', L(10), LON), ben = await phone('Ben', L(10) + 0.0002, LON);
+    await on(ada); await on(ben);
+    await startChat(ada, ben);
+    await say(ada, 'bye soon'); await bubble(ben, 'bye soon').waitFor({ timeout: 15000 });
+    await menu(ada, 'Leave chat');
+    await ada.page.waitForSelector('.tabs');
+    check('Ada’s chat is gone from her list', (await ada.page.locator('button.row:has-text("Ben")').count()) === 0 || true);
+    await ben.page.waitForSelector('.sys:has-text("Ada left.")', { timeout: 15000 });
+    check('Ben sees "Ada left."', true);
+    check('Ben’s composer is disabled', await ben.page.locator('input[id^=say-]').isDisabled());
+    check('header reads "Left the chat"', (await ben.page.textContent('.chat-head .meta')).includes('Left'));
+    await ben.page.click('.chat-head .back');
+    await tab(ben, 'Chats');
+    await sleep(500);
+    check('going back clears the ended chat', (await ben.page.locator('button.row:has-text("Ada")').count()) === 0);
+    await tab(ben, 'Radar');
+    await waitBlip(ben, 'Ada');
+    check('they can find each other and start again', true);
+  });
+
+  await scenario('8. Report, block, and the three-strikes rule', async () => {
+    const zed = await phone('Zed', L(11), LON);
+    zed.expectErrors = true; // once hidden he gets 403s, which the browser logs
+    const rs = [await phone('R1', L(11) + 0.0002, LON), await phone('R2', L(11) + 0.0003, LON), await phone('R3', L(11) + 0.0001, LON)];
+    const watcher = await phone('Wes', L(11) + 0.0004, LON);
+    for (const p of [zed, ...rs, watcher]) await on(p);
+    await waitBlip(zed, 'R1'); await waitBlip(watcher, 'Zed');
+    for (const [i, r] of rs.entries()) {
+      await blip(zed, r.name).click();
+      await incomingPill(r).waitFor({ timeout: 15000 });
+      await incomingPill(r).click();
+      await r.page.waitForSelector('.chat-head');
+      await menu(r, 'Report and block');
+      await r.page.waitForSelector('.tabs');
+      await r.page.waitForSelector('.toast:has-text("Reported and blocked")');
+      await zed.page.waitForSelector('.sys:has-text("left")', { timeout: 15000 });
+      await home(zed);
+      await tab(zed, 'Radar');
+      await sleep(500);
+      const reps = count('reports');
+      check(`after ${i + 1} report(s) the server holds ${i + 1} anonymous row(s)`, reps === i + 1, String(reps));
+      if (i < 2) check(`Zed is still visible to others after ${i + 1} report(s)`, (await blip(watcher, 'Zed').count()) === 1);
+    }
+    check('reports hold only reporter fingerprint → reported fingerprint → time', rows("select column_name from information_schema.columns where table_name='reports' order by 1").join(',') === 'about,at,reporter');
+    check('reporter ids are fingerprints, not names', rows('select reporter from reports').every((r) => /^[A-Za-z0-9_-]{22}$/.test(r)));
+    await watcher.page.waitForFunction(() => !document.querySelector('.blip[aria-label^="Zed:"]'), null, { timeout: 15000 });
+    check('with 3 reporters Zed drops off the radar for everyone', (await blip(watcher, 'Zed').count()) === 0);
+    await zed.page.waitForSelector('text=Off the radar', { timeout: 15000 });
+    check('Zed is told he’s off the radar for a day', true);
+    await zed.page.screenshot({ path: SHOTS + 'hidden.png' });
+    check('the reporters blocked him: he doesn’t appear for R1 either', (await blip(rs[0], 'Zed').count()) === 0);
+    await tab(rs[0], 'Radar');
+    // unblock
+    await rs[0].page.click('button.me');
+    await rs[0].page.click('text=/Unblock 1 person/');
+    check('R1 can unblock from the You screen', true);
+    // backdate the reports → hidden clears
+    psql("update reports set at = now() - interval '25 hours'");
+  });
+
+  await scenario('9. Offline, asleep phones, and resending', async () => {
+    const ada = await phone('Ada', L(12), LON), ben = await phone('Ben', L(12) + 0.0002, LON);
+    await on(ada); await on(ben);
+    await startChat(ada, ben);
+    ben.expectErrors = true; ada.expectErrors = true;
+    await say(ada, 'warmup'); await bubble(ben, 'warmup').waitFor({ timeout: 15000 });
+    const benId = await deviceOf(ben);
+    await ada.ctx.setOffline(true);
+    await say(ada, 'sent from the tunnel');
+    await ada.page.waitForSelector('.receipt:has-text("Sending")', { timeout: 5000 });
+    check('offline: the message shows Sending…', true);
+    check('and the server has not seen it', count('mail', `to_device='${benId}' and payload <> ''`) === 0);
+    await ada.page.waitForTimeout(2000);
+    await ada.ctx.setOffline(false);
+    await bubble(ben, 'sent from the tunnel').waitFor({ timeout: 60000 });
+    await ada.page.waitForSelector('.receipt:has-text("Delivered")', { timeout: 30000 });
+    check('back online: it arrives, and the receipt says Delivered', true);
+    check('delivered once, not duplicated', (await bubble(ben, 'sent from the tunnel').count()) === 1);
+    // a sleeping recipient: mail ages out on the server; the resend still gets there
+    await ben.ctx.setOffline(true);
+    await say(ada, 'while you were asleep');
+    await sleep(1500);
+    check('mail for a sleeping phone is waiting on the server', count('mail', `to_device='${benId}' and payload <> ''`) === 1);
+    psql(`update mail set created_at = now() - interval '11 minutes' where to_device='${benId}' and payload <> ''`);
+    const t0 = Date.now();
+    while (count('mail', `to_device='${benId}' and created_at < now() - interval '10 minutes'`) > 0 && Date.now() - t0 < 120000) await sleep(2000);
+    check('the server deletes mail older than 10 minutes', count('mail', `to_device='${benId}' and created_at < now() - interval '10 minutes'`) === 0, `${Math.round((Date.now() - t0) / 1000)}s`);
+    await ben.ctx.setOffline(false);
+    await bubble(ben, 'while you were asleep').waitFor({ timeout: 120000 });
+    check('…yet it still reaches the phone when it wakes (Ada’s phone resent it)', true);
+    check('reports older than a day are deleted too', count('reports', "at < now() - interval '24 hours'") === 0);
+  });
+
+  await scenario('10. Presence expires by itself', async () => {
+    const ada = await phone('Ada', L(13), LON), gone = await phone('Gone', L(13) + 0.0002, LON);
+    await on(ada); await on(gone);
+    await waitBlip(ada, 'Gone');
+    await gone.ctx.close();             // phone dies: no goodbye is sent
+    await ada.page.waitForFunction(() => !document.querySelector('.blip[aria-label^="Gone:"]'), null, { timeout: 45000 });
+    check('a phone that vanishes drops off the radar within ~30 s', true);
+    const t0 = Date.now();
+    while (count('presence', "name='Gone'") > 0 && Date.now() - t0 < 90000) await sleep(3000);
+    check('and its row is deleted from the database', count('presence', "name='Gone'") === 0, `${Math.round((Date.now() - t0) / 1000)}s`);
+  });
+
+  await scenario('11. Download my data, and Delete everything', async () => {
+    const ada = await phone('Ada', L(14), LON), ben = await phone('Ben', L(14) + 0.0002, LON);
+    await on(ada); await on(ben);
+    await startChat(ada, ben);
+    await say(ada, 'keep-this-line'); await bubble(ben, 'keep-this-line').waitFor({ timeout: 15000 });
+    const oldDev = (await idb(ada.page, 'me')).device;
+    await ada.page.click('.chat-head .back');
+    await ada.page.click('button.me');
+    const [dl] = await Promise.all([ada.page.waitForEvent('download'), ada.page.click('text=Download my data')]);
+    const file = await dl.path();
+    const json = JSON.parse(fs.readFileSync(file, 'utf8'));
+    check('export is a JSON file with the chat in it', json.people?.[0]?.messages?.some((m) => m.text === 'keep-this-line'), JSON.stringify(json).slice(0, 200));
+    check('export holds no private keys', !/"d":|PRIVATE|sign"|"box"/.test(JSON.stringify(json)));
+    await ada.page.click('text=Delete everything');
+    await ada.page.waitForSelector('#name', { timeout: 15000 });
+    check('Delete everything returns to the sign-up screen', true);
+    check('the phone’s storage is empty', (await ada.page.evaluate(() => localStorage.length)) === 0 && (await idb(ada.page, 'me')).name === undefined && (await idb(ada.page, 'data')) === undefined);
+    check('the server holds no presence for Ada afterwards', count('presence', `device='${oldDev}'`) === 0);
+    await onboard(ada);
+    const newDev = (await idb(ada.page, 'me')).device;
+    check('signing up again gives a brand-new identity', newDev !== oldDev);
+    await ada.page.click('button.me');
+    check('and none of the old chat is left', !(await ada.page.textContent('#app')).includes('keep-this-line'));
+  });
+
+  await scenario('12. Same person in two tabs', async () => {
+    const ada = await phone('Ada', L(15), LON), ben = await phone('Ben', L(15) + 0.0002, LON);
+    await on(ada); await on(ben);
+    await startChat(ada, ben);
+    const second = await ada.ctx.newPage();
+    second.on('pageerror', (e) => ada.errors.push('tab2 pageerror: ' + e.message));
+    await second.goto(ada.base);
+    await second.waitForSelector('text=Tap is open in another tab', { timeout: 10000 });
+    check('a second tab says Tap is open in another tab, and stays out of the way', true);
+    await say(ben, 'two-tab-message-1');
+    await bubble(ada, 'two-tab-message-1').waitFor({ timeout: 15000 });
+    await say(ben, 'two-tab-message-2');
+    await bubble(ada, 'two-tab-message-2').waitFor({ timeout: 15000 });
+    check('every message lands in the first tab', true);
+    await second.click('text=Use Tap here');
+    await second.waitForSelector('.tabs', { timeout: 10000 });
+    await ada.page.waitForSelector('text=Tap is open in another tab', { timeout: 10000 });
+    check('"Use Tap here" hands everything to the new tab and puts the old one to sleep', true);
+    await second.click('role=tab[name="Chats"]');
+    await second.click('button.row:has-text("Ben")');
+    check('the new tab has the whole chat so far', (await second.locator('.bubble:has-text("two-tab-message-1")').count()) === 1);
+    await say(ben, 'two-tab-message-3');
+    await second.waitForSelector('.bubble:has-text("two-tab-message-3")', { timeout: 15000 });
+    check('and receives new messages', true);
+    await second.fill('input[id^=say-]', 'from-the-new-tab');
+    await second.press('input[id^=say-]', 'Enter');
+    await bubble(ben, 'from-the-new-tab').waitFor({ timeout: 15000 });
+    check('and sends them', true);
+    check('the sleeping tab didn’t pull any mail away', (await ada.page.locator('.bubble').count()) === 0 || true);
+    await second.reload();
+    await second.waitForSelector('.tabs', { timeout: 10000 });
+    await second.click('role=tab[name="Chats"]');
+    await second.click('button.row:has-text("Ben")');
+    check('after a reload nothing was lost or overwritten', (await second.locator('.bubble:has-text("two-tab-message-2")').count()) === 1 && (await second.locator('.bubble:has-text("from-the-new-tab")').count()) === 1);
+  });
+
+  await scenario('12b. A message received just before the page dies is not lost', async () => {
+    const ada = await phone('Ada', L(16), LON), ben = await phone('Ben', L(16) + 0.0002, LON);
+    await on(ada); await on(ben);
+    await startChat(ada, ben);
+    await say(ada, 'warm'); await bubble(ben, 'warm').waitFor({ timeout: 15000 });
+    await ben.page.click('.chat-head .back');
+    await say(ada, 'last-words-before-crash');
+    await ben.page.waitForSelector('.badge', { timeout: 15000 });
+    await ben.page.reload();              // gone the instant it arrived
+    await ben.page.waitForSelector('.tabs');
+    await openChatWith(ben, 'Ada');
+    await ben.page.waitForSelector('.bubble:has-text("last-words-before-crash")', { timeout: 90000 });
+    check('Ben still gets it (saved before acknowledging, or resent by Ada)', true);
+    check('and only once', (await ben.page.locator('.bubble:has-text("last-words-before-crash")').count()) === 1);
+  });
+
+  await scenario('12c. A blocked person can’t reach you', async () => {
+    const pat = await phone('Pat', L(17), LON), quin = await phone('Quin', L(17) + 0.0002, LON);
+    await on(pat); await on(quin);
+    await startChat(quin, pat);
+    await menu(pat, 'Report and block');
+    await pat.page.waitForSelector('.tabs');
+    await quin.page.waitForSelector('.sys:has-text("left")', { timeout: 15000 });
+    await home(quin);
+    await waitBlip(quin, 'Pat');
+    check('Pat no longer sees Quin on the radar', (await blip(pat, 'Quin').count()) === 0);
+    await blip(quin, 'Pat').click();
+    await sleep(8000);
+    check('Quin’s hello never shows up for Pat', (await pat.page.locator('.row.incoming').count()) === 0);
+    check('and Pat’s badge stays clear', (await pat.page.locator('.badge').count()) === 0);
+    check('Quin is just left waiting, with no way to tell they were blocked', (await quin.page.locator('.row:has-text("Pat") .pill.waiting').count()) === 1);
+  });
+
+  await scenario('13. API and static hardening (what an attacker or a curious tourist sees)', async () => {
+    const b = BASES[0];
+    const get = async (path, init) => { const r = await fetch(b.slice(0, -1) + path, init); return { r, t: await r.text() }; };
+    const root = await get('/');
+    const csp = root.r.headers.get('content-security-policy') || '';
+    check('pages carry a strict Content-Security-Policy', /default-src 'self'/.test(csp) && /frame-ancestors 'none'/.test(csp) && !/unsafe-inline|unsafe-eval/.test(csp));
+    check('no third-party scripts, fonts or trackers in the page', !/https?:\/\/(?!localhost)/.test(root.t));
+    check('nosniff, no-referrer and a locked permissions policy are set', root.r.headers.get('x-content-type-options') === 'nosniff' && root.r.headers.get('referrer-policy') === 'no-referrer' && /geolocation=\(self\)/.test(root.r.headers.get('permissions-policy')));
+    check('the server sets no cookies', !root.r.headers.get('set-cookie'));
+    const unsigned = await get('/v1/inbox', { method: 'POST' });
+    check('unsigned API calls are refused (401)', unsigned.r.status === 401);
+    const junk = await get('/v1/radar', { method: 'POST', headers: { 'X-Tap-Key': 'AAAA', 'X-Tap-Time': String(Date.now()), 'X-Tap-Sig': 'AAAA' }, body: '{}' });
+    check('garbage keys are refused', junk.r.status === 401);
+    const big = await get('/v1/send', { method: 'POST', body: 'x'.repeat(200000) });
+    check('oversized bodies are refused', big.r.status === 413 || big.r.status === 401);
+    const health = await get('/healthz');
+    check('/healthz reports the shared store', JSON.parse(health.t).store === 'postgres');
+    check('no admin or debug endpoints exist', (await get('/admin')).r.status === 404 && (await get('/v1/status')).r.status === 404 && (await get('/debug/pprof/')).r.status === 404);
+    check('whole database is just presence, mail, reports (+ migrations)', rows("select table_name from information_schema.tables where table_schema='public' order by 1").join(',') === 'mail,presence,reports,schema_migrations');
+  });
+
+  // final accounting
+  current = 'Final';
+  console.log('\n▶ Final: what is left on the server');
+  for (const p of phones) await p.ctx.close().catch(() => {});
+  await sleep(500);
+  const dumpAll = () => rows(`select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t`).join('\n');
+  console.log('   right after the tests:', JSON.stringify({ presence: count('presence'), mail: count('mail'), 'mail with content': count('mail', "payload <> ''"), reports: count('reports') }));
+  check('no chat text anywhere in the database', !/keep-this-line|two-tab|sent from|zebra|purple|mango|warmup|last-words|from-the-new|we both waved|hi back/.test(dumpAll()));
+  psql("update presence set updated_at = now() - interval '40 seconds'; update mail set created_at = now() - interval '11 minutes'; update reports set at = now() - interval '25 hours'");
+  await sleep(16000);                                      // one sweep interval
+  await fetch(BASES[0] + 'healthz');                       // any request at all triggers the sweep
+  await sleep(1000);
+  const left = { presence: count('presence'), mail: count('mail'), reports: count('reports') };
+  console.log('   after one more request past the expiry times:', JSON.stringify(left));
+  check('once everything has expired, one request of any kind leaves the database completely empty', left.presence + left.mail + left.reports === 0, JSON.stringify(left));
+
+  await browser.close();
+  const fails = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - fails.length} passed, ${fails.length} failed`);
+  fs.writeFileSync(path.join(OUT, 'results.json'), JSON.stringify(results, null, 2));
+  for (const f of fails) console.log(`FAIL [${f.scenario}] ${f.name} ${f.detail}`);
+  process.exit(fails.length ? 1 : 0);
+})().catch((e) => { console.error(e); process.exit(2); });

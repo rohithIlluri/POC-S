@@ -49,6 +49,10 @@ The server is a switchboard and only ever holds short-lived rows:
 | Sealed messages | until delivered, then emptied; deleted after 10 min | so a message can wait for the other phone's next poll |
 | Reports: reporter and reported device | 24 h | 3 reports hide a phone for a day |
 
+Rows stop being visible the moment they expire. They are physically erased
+by the next request to any server instance (each sweeps at most every 15 s),
+so if nobody is using Tap an expired row waits until the next visit.
+
 There are no accounts, sessions, profiles, chat logs, connections or game
 state on the server. In Postgres, that's three tables (`presence`, `mail`,
 `reports`), and old rows are deleted as requests come in.
@@ -68,6 +72,12 @@ state on the server. In Postgres, that's three tables (`presence`, `mail`,
   never coordinates. Others see only "here" (≤ 40 m) or "nearby" (≤ 100 m).
 - **Your data.** *You → Download my data* exports everything as JSON.
   *Delete everything* wipes the phone.
+- **One tab at a time.** Mail is handed out once, so a second tab would
+  split your messages with the first. The second tab asks before taking over.
+- **Hardening.** Strict Content-Security-Policy (no outside scripts or
+  fonts), `no-referrer`, no cookies, and every API answer is `no-store`.
+- **Never lose a message.** A phone saves what it received before telling
+  the sender "got it"; the sender resends until then.
 
 The trade-offs of keeping nothing:
 - Clearing the browser's site data loses your People and chats for good.
@@ -143,3 +153,7 @@ go test -race ./...                                   # in-memory
 TAP_TEST_PG=postgres://… go test -race -count=1 ./... # and Postgres
 node --test web/tap.test.mjs                          # keys, sealing, geohash, Outbreak
 ```
+
+`e2e/run.sh` plays every scenario in real browsers against two servers
+sharing Postgres and checks the database after each step. See
+`e2e/README.md`.

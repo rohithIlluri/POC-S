@@ -71,8 +71,17 @@ const S = {
 
 let saveTimer = null;
 function save() {
+  if (S.elsewhere) return;
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => store('data', { peers: S.peers, blocks: S.blocks, game: S.game }).catch(() => {}), 150);
+  saveTimer = setTimeout(saveNow, 150);
+}
+// saveNow writes at once. Whatever we tell another phone we've received
+// ("ack") is saved first, so a crash can't lose a message they've stopped
+// resending.
+function saveNow() {
+  clearTimeout(saveTimer);
+  if (S.elsewhere) return Promise.resolve();
+  return store('data', { peers: S.peers, blocks: S.blocks, game: S.game }).catch(() => {});
 }
 function changed() { save(); render(); }
 
@@ -111,7 +120,7 @@ async function sendReliably(p, msg) {
   msg.id = newId();
   const item = { id: msg.id, msg, at: Date.now(), last: 0, wait: RETRY_FIRST_MS, sent: false };
   (p.out ||= []).push(item);
-  save();
+  await saveNow(); // queued for good before the first try
   await attempt(p, item, true);
   return msg.id;
 }
@@ -131,7 +140,7 @@ async function attempt(p, item, firstTime = false) {
 
 let retrying = false;
 async function retryTick() {
-  if (retrying) return false;
+  if (retrying || S.elsewhere) return false;
   retrying = true;
   let any = false;
   const now = Date.now();
@@ -199,7 +208,7 @@ function stopRadar(tellServer = true) {
 
 let radarBusy = false;
 async function radarTick() {
-  if (!S.radar.on || !S.radar.gh || radarBusy) return;
+  if (!S.radar.on || !S.radar.gh || radarBusy || S.elsewhere) return;
   radarBusy = true;
   try {
     const res = await api('POST', '/v1/radar', { name: S.me.name, geohash: S.radar.gh, box_key: S.me.boxPub, bind: S.me.bind });
@@ -227,22 +236,29 @@ const onRadar = (device) => S.radar.people.find((x) => x.device === device);
 
 let inboxBusy = false;
 async function inboxTick() {
-  if (inboxBusy || !S.me) return;
+  if (inboxBusy || !S.me || S.elsewhere) return;
   inboxBusy = true;
   let got = false;
+  let received = 0;
   const acks = new Map(); // device -> { device, boxKey, ids }
   try {
     const { mail } = await api('POST', '/v1/inbox');
-    for (const m of mail || []) got = (await receive(m, acks)) || got;
+    received = (mail || []).length;
+    for (const m of mail || []) {
+      try { got = (await receive(m, acks)) || got; } catch { /* one bad envelope can't cost us the rest */ }
+    }
   } catch { /* offline or busy; try again soon */ }
+  if (received) await saveNow(); // keep it before telling them we have it
   for (const a of acks.values()) sendQuietly(a, { t: 'ack', ids: a.ids.slice(0, 100) });
   if (await retryTick()) save();
   inboxBusy = false;
   if (expireAsks()) got = true;
   if (got) changed();
 }
-function inboxLoop() {
-  inboxTick().finally(() => setTimeout(inboxLoop, document.hidden ? INBOX_HIDDEN_MS : INBOX_MS));
+let loopGen = 0;
+function inboxLoop(gen = ++loopGen) {
+  if (gen !== loopGen || S.elsewhere) return;
+  inboxTick().finally(() => setTimeout(() => inboxLoop(gen), document.hidden ? INBOX_HIDDEN_MS : INBOX_MS));
 }
 
 const talking = (p) => !!p && (p.state === 'chat' || p.state === 'connected');
@@ -295,6 +311,8 @@ async function handle(p, m, msg, box, now) {
       if (p?.state === 'asked') { // we both said hi
         p.state = 'chat';
         p.msgs.push(sys(`You and ${p.name} both said hi.`));
+        if (!S.chat) { S.chat = p.device; S.you = false; }
+        buzz();
       } else if (!talking(p)) {
         p = S.peers[m.from] = newPeer(m.from, cleanName(msg.name), m.from_key, box, 'incoming');
         notify(`${p.name} said hi`, 'Open Tap to chat.', p.device);
@@ -605,7 +623,8 @@ function render() {
   lastView = view;
 
   let screen;
-  if (!S.me) screen = onboarding();
+  if (S.elsewhere) screen = elsewhereScreen();
+  else if (!S.me) screen = onboarding();
   else if (chat) screen = chatScreen(chat);
   else if (S.you) screen = youScreen();
   else screen = tabbed();
@@ -985,8 +1004,54 @@ async function deleteEverything() {
 
 // ---- start ----
 
+// Only one tab can be Tap at a time. Mail is handed out once, so two tabs
+// would split your messages between them and overwrite each other's saves.
+function claim(steal = false) {
+  if (!navigator.locks) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    navigator.locks.request('tap-active', { ifAvailable: !steal, steal }, (lock) => {
+      if (!lock) { resolve(false); return undefined; }
+      resolve(true);
+      return new Promise(() => {}); // held until this page goes away
+    }).catch(takenOver); // another tab took over
+  });
+}
+
+function takenOver() {
+  S.elsewhere = true;
+  clearInterval(S.radar.timer);
+  if (S.radar.watch !== null && navigator.geolocation) navigator.geolocation.clearWatch(S.radar.watch);
+  Object.assign(S.radar, { watch: null, timer: null });
+  render();
+}
+
+async function useHere() {
+  await claim(true);
+  S.elsewhere = false;
+  await start();
+}
+
+function elsewhereScreen() {
+  return [h('div', { class: 'screen' }, h('div', { class: 'start' },
+    h('div', { class: 'radar mini idle' }),
+    h('h1', { class: 'wordmark' }, 'Tap'),
+    h('p', { class: 'lede' }, 'Tap is open in another tab or window.'),
+    h('button', { class: 'go', onclick: useHere }, 'Use Tap here'),
+    h('p', { class: 'fine' }, 'Only one tab can be Tap at a time, so your messages never get split between them.')))];
+}
+
 async function boot() {
   indexedDB.deleteDatabase('tap'); // sessions from the old, account-based Tap
+  if (!(await claim())) {
+    S.elsewhere = true;
+    render();
+    return;
+  }
+  await start();
+}
+
+let weekTimer = null;
+async function start() {
   try {
     S.me = (await load('me')) || null;
     const data = (await load('data')) || {};
@@ -1009,15 +1074,16 @@ async function boot() {
     if (localStorage.getItem('tap.radar') === 'on') startRadar();
   }
   render();
-  setInterval(async () => { // a new week can start while the app is open
-    if (S.me && S.game) {
+  clearInterval(weekTimer);
+  weekTimer = setInterval(async () => { // a new week can start while the app is open
+    if (S.me && S.game && !S.elsewhere) {
       const g = await thisWeek(S.game, S.me.device);
       if (g !== S.game) { S.game = g; changed(); }
     }
   }, 60000);
 }
 
-document.addEventListener('visibilitychange', () => { if (!document.hidden) inboxTick(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !S.elsewhere) inboxTick(); });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (S.moment) S.moment = null;

@@ -83,18 +83,35 @@ func New(cfg Config, st store.Store) *Server {
 	return s
 }
 
+// The app loads nothing from anywhere else and talks only to this server, so
+// the browser is told to refuse anything more. That also keeps a stray script
+// from reaching the keys or the chats on the phone.
+// forgetEvery is how often an instance sweeps expired rows while it is busy.
+// Expired rows are already invisible to everyone; this is when they're erased.
+const forgetEvery = 15 * time.Second
+
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
+	"connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", contentSecurityPolicy)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Permissions-Policy", "geolocation=(self), camera=(), microphone=(), payment=(), usb=()")
+	h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	h.Set("Cache-Control", "no-cache") // the app files are tiny; a fix should reach phones at once
 	s.forgetOld()
 	s.mux.ServeHTTP(w, r)
 }
 
-// forgetOld deletes expired rows at most once a minute per instance. It runs
+// forgetOld deletes expired rows at most every forgetEvery per instance. It runs
 // on requests rather than a timer because serverless instances sleep
 // between them.
 func (s *Server) forgetOld() {
 	now := s.cfg.Now()
 	s.forgetMu.Lock()
-	if now.Sub(s.lastForget) < time.Minute {
+	if now.Sub(s.lastForget) < forgetEvery {
 		s.forgetMu.Unlock()
 		return
 	}
