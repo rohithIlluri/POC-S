@@ -171,13 +171,38 @@ type Presence struct {
 	UpdatedAt time.Time
 }
 
-// Ping is one person tapping another on the radar. Two pings, one each
-// way, make a connection; TapID is set on both once they have.
+// Ping is one person asking another on the radar to chat. A ping back
+// opens the chat; ChatID is set on both once it has.
 type Ping struct {
 	From, To  string
 	DeviceID  string // the sender's device
 	CreatedAt time.Time
-	TapID     string
+	ChatID    string
+}
+
+// Chat is a text conversation between two people. It starts as a pair of
+// strangers on the radar and disappears when either leaves, unless both
+// pressed Connect: then they're connected and the chat is Kept.
+type Chat struct {
+	ID                 string
+	UserA, UserB       string // in Pair order
+	DeviceA, DeviceB   string
+	Geohash            string // where it started, for the tap Connect makes
+	CreatedAt          time.Time
+	UpdatedAt          time.Time // last message or change
+	ConnectA, ConnectB bool
+	Kept               bool   // between connected people: never pruned
+	ClosedBy           string // who left; the chat is over
+	LastSeq            int
+}
+
+// Message is one line of a chat. Seq counts up from 1 within the chat.
+type Message struct {
+	ChatID string
+	Seq    int
+	From   string
+	Text   string
+	At     time.Time
 }
 
 // GameState is a player's side in one week of Outbreak.
@@ -246,6 +271,15 @@ type Tx interface {
 	PingsTo(userID string, since time.Time) []Ping
 	PingsFrom(userID string, since time.Time) []Ping
 	PruneRadar(before time.Time) // drop presence and pings older than before
+
+	PutChat(Chat)
+	Chat(id string) (Chat, bool)
+	OpenChatBetween(a, b string) (Chat, bool) // the pair's chat that nobody has left
+	ChatsOf(userID string) []Chat             // open chats, newest activity first
+	DeleteChat(id string)                     // and its messages
+	PutMessage(Message)
+	Messages(chatID string, afterSeq int) []Message // in order
+	PruneChats(before time.Time)                    // delete chats not Kept with no activity since before
 
 	PendingClaims(pairKey string) []PendingClaim
 	PutPendingClaim(PendingClaim)

@@ -719,15 +719,15 @@ func (t *pgTx) PresenceNear(minLat, maxLat, minLon, maxLon float64, since time.T
 }
 
 func (t *pgTx) PutPing(p Ping) {
-	t.exec(`INSERT INTO radar_pings (from_user, to_user, device_id, created_at, tap_id) VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (from_user, to_user) DO UPDATE SET device_id = $3, created_at = $4, tap_id = $5`,
-		p.From, p.To, p.DeviceID, p.CreatedAt, p.TapID)
+	t.exec(`INSERT INTO radar_pings (from_user, to_user, device_id, created_at, chat_id) VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (from_user, to_user) DO UPDATE SET device_id = $3, created_at = $4, chat_id = $5`,
+		p.From, p.To, p.DeviceID, p.CreatedAt, p.ChatID)
 }
 
-const pingCols = `from_user, to_user, device_id, created_at, tap_id`
+const pingCols = `from_user, to_user, device_id, created_at, chat_id`
 
 func scanPing(p *Ping) func(pgx.Row) error {
-	return func(row pgx.Row) error { return row.Scan(&p.From, &p.To, &p.DeviceID, &p.CreatedAt, &p.TapID) }
+	return func(row pgx.Row) error { return row.Scan(&p.From, &p.To, &p.DeviceID, &p.CreatedAt, &p.ChatID) }
 }
 
 func (t *pgTx) Ping(from, to string) (Ping, bool) {
@@ -764,4 +764,71 @@ func (t *pgTx) PingsFrom(userID string, since time.Time) []Ping {
 func (t *pgTx) PruneRadar(before time.Time) {
 	t.exec(`DELETE FROM radar_presence WHERE updated_at < $1`, before)
 	t.exec(`DELETE FROM radar_pings WHERE created_at < $1`, before)
+}
+
+const chatCols = `id, user_a, user_b, device_a, device_b, geohash, created_at, updated_at, connect_a, connect_b, kept, closed_by, last_seq`
+
+func scanChat(c *Chat) func(pgx.Row) error {
+	return func(row pgx.Row) error {
+		return row.Scan(&c.ID, &c.UserA, &c.UserB, &c.DeviceA, &c.DeviceB, &c.Geohash, &c.CreatedAt, &c.UpdatedAt,
+			&c.ConnectA, &c.ConnectB, &c.Kept, &c.ClosedBy, &c.LastSeq)
+	}
+}
+
+func (t *pgTx) PutChat(c Chat) {
+	t.exec(`INSERT INTO chats (`+chatCols+`) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		ON CONFLICT (id) DO UPDATE SET device_a = $4, device_b = $5, geohash = $6, updated_at = $8,
+		connect_a = $9, connect_b = $10, kept = $11, closed_by = $12, last_seq = $13`,
+		c.ID, c.UserA, c.UserB, c.DeviceA, c.DeviceB, c.Geohash, c.CreatedAt, c.UpdatedAt, c.ConnectA, c.ConnectB, c.Kept, c.ClosedBy, c.LastSeq)
+}
+
+func (t *pgTx) Chat(id string) (Chat, bool) {
+	var c Chat
+	ok := t.one(scanChat(&c), `SELECT `+chatCols+` FROM chats WHERE id = $1`, id)
+	return c, ok
+}
+
+func (t *pgTx) OpenChatBetween(a, b string) (Chat, bool) {
+	a, b = Pair(a, b)
+	var c Chat
+	ok := t.one(scanChat(&c), `SELECT `+chatCols+` FROM chats WHERE user_a = $1 AND user_b = $2 AND closed_by = '' ORDER BY created_at DESC LIMIT 1`, a, b)
+	return c, ok
+}
+
+func (t *pgTx) ChatsOf(userID string) []Chat {
+	var out []Chat
+	t.many(func(rows pgx.Rows) error {
+		var c Chat
+		if err := scanChat(&c)(rows); err != nil {
+			return err
+		}
+		out = append(out, c)
+		return nil
+	}, `SELECT `+chatCols+` FROM chats WHERE (user_a = $1 OR user_b = $1) AND closed_by = '' ORDER BY updated_at DESC`, userID)
+	return out
+}
+
+func (t *pgTx) DeleteChat(id string) {
+	t.exec(`DELETE FROM chats WHERE id = $1`, id) // cascades to messages
+}
+
+func (t *pgTx) PutMessage(m Message) {
+	t.exec(`INSERT INTO chat_messages (chat_id, seq, from_user, text, at) VALUES ($1, $2, $3, $4, $5)`, m.ChatID, m.Seq, m.From, m.Text, m.At)
+}
+
+func (t *pgTx) Messages(chatID string, afterSeq int) []Message {
+	var out []Message
+	t.many(func(rows pgx.Rows) error {
+		m := Message{ChatID: chatID}
+		if err := rows.Scan(&m.Seq, &m.From, &m.Text, &m.At); err != nil {
+			return err
+		}
+		out = append(out, m)
+		return nil
+	}, `SELECT seq, from_user, text, at FROM chat_messages WHERE chat_id = $1 AND seq > $2 ORDER BY seq`, chatID, afterSeq)
+	return out
+}
+
+func (t *pgTx) PruneChats(before time.Time) {
+	t.exec(`DELETE FROM chats WHERE NOT kept AND updated_at < $1`, before)
 }

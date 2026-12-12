@@ -464,11 +464,11 @@ func TestRadarPresenceAndPings(t *testing.T) {
 		if !ok {
 			t.Fatal("ping a->b missing")
 		}
-		p.TapID = "tap_1"
+		p.ChatID = "cht_1"
 		x.PutPing(p)
 	})
 	tx(t, st, func(x store.Tx) {
-		if p, _ := x.Ping("usr_a", "usr_b"); p.TapID != "tap_1" {
+		if p, _ := x.Ping("usr_a", "usr_b"); p.ChatID != "cht_1" {
 			t.Fatalf("tap id not saved: %+v", p)
 		}
 		x.PruneRadar(t0.Add(-time.Minute)) // drops c's old ping only
@@ -487,6 +487,59 @@ func TestRadarPresenceAndPings(t *testing.T) {
 		x.DeletePresence("usr_a")
 		if _, ok := x.Presence("usr_a"); ok {
 			t.Fatal("presence not deleted")
+		}
+	})
+}
+
+func TestChats(t *testing.T) {
+	st := storetest.New(t)
+	seedUsers(t, st, "usr_a", "usr_b", "usr_c")
+	tx(t, st, func(x store.Tx) {
+		x.PutChat(store.Chat{ID: "cht_1", UserA: "usr_a", UserB: "usr_b", DeviceA: "d_a", DeviceB: "d_b", Geohash: "9yzgez3", CreatedAt: t0, UpdatedAt: t0})
+		x.PutChat(store.Chat{ID: "cht_2", UserA: "usr_a", UserB: "usr_c", CreatedAt: t0, UpdatedAt: t0.Add(time.Minute), Kept: true})
+		x.PutMessage(store.Message{ChatID: "cht_1", Seq: 1, From: "usr_a", Text: "hi", At: t0})
+		x.PutMessage(store.Message{ChatID: "cht_1", Seq: 2, From: "usr_b", Text: "hey", At: t0})
+		c, _ := x.Chat("cht_1")
+		c.LastSeq, c.ConnectA = 2, true
+		x.PutChat(c)
+	})
+	tx(t, st, func(x store.Tx) {
+		c, ok := x.OpenChatBetween("usr_b", "usr_a")
+		if !ok || c.ID != "cht_1" || c.LastSeq != 2 || !c.ConnectA || c.ConnectB || c.Geohash != "9yzgez3" {
+			t.Fatalf("open chat = %+v %v", c, ok)
+		}
+		if got := x.ChatsOf("usr_a"); len(got) != 2 || got[0].ID != "cht_2" {
+			t.Fatalf("chats of a, newest first: %+v", got)
+		}
+		if m := x.Messages("cht_1", 1); len(m) != 1 || m[0].Text != "hey" || m[0].From != "usr_b" {
+			t.Fatalf("messages after 1 = %+v", m)
+		}
+		c, _ = x.Chat("cht_1")
+		c.ClosedBy = "usr_b"
+		x.PutChat(c)
+	})
+	tx(t, st, func(x store.Tx) {
+		if _, ok := x.OpenChatBetween("usr_a", "usr_b"); ok {
+			t.Fatal("a left chat is not open")
+		}
+		if got := x.ChatsOf("usr_b"); len(got) != 0 {
+			t.Fatalf("b has no open chats: %+v", got)
+		}
+		x.PruneChats(t0.Add(time.Hour)) // cht_1 goes, the kept cht_2 stays
+		if _, ok := x.Chat("cht_1"); ok {
+			t.Fatal("stale chat survived prune")
+		}
+		if len(x.Messages("cht_1", 0)) != 0 {
+			t.Fatal("pruned chat's messages survived")
+		}
+		if _, ok := x.Chat("cht_2"); !ok {
+			t.Fatal("kept chat was pruned")
+		}
+		x.DeleteUser("usr_c")
+	})
+	tx(t, st, func(x store.Tx) {
+		if _, ok := x.Chat("cht_2"); ok {
+			t.Fatal("a deleted user's chat survived")
 		}
 	})
 }

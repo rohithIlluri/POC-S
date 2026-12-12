@@ -85,18 +85,18 @@ func (s *Server) radarView(tx store.Tx, me store.Presence, now time.Time) ([]rad
 	sent, received := map[string]bool{}, map[string]bool{}
 	matches := []radarMatch{}
 	for _, p := range tx.PingsFrom(me.UserID, pingSince) {
-		if p.TapID == "" {
+		if p.ChatID == "" {
 			sent[p.To] = true
 			continue
 		}
 		if u, ok := tx.User(p.To); ok {
 			e, _ := tx.Edge(store.Pair(me.UserID, p.To))
-			matches = append(matches, radarMatch{TapID: p.TapID, TapCount: e.TapCount,
+			matches = append(matches, radarMatch{TapID: p.ChatID, TapCount: e.TapCount,
 				Peer: map[string]string{"user_id": u.ID, "display_name": u.DisplayName, "photo_url": u.PhotoURL}})
 		}
 	}
 	for _, p := range tx.PingsTo(me.UserID, pingSince) {
-		if p.TapID == "" {
+		if p.ChatID == "" {
 			received[p.From] = true
 		}
 	}
@@ -166,7 +166,7 @@ func (s *Server) handleRadarOff(w http.ResponseWriter, _ *http.Request, userID s
 	err := s.st.Tx(func(tx store.Tx) error {
 		tx.DeletePresence(userID)
 		for _, p := range tx.PingsFrom(userID, time.Time{}) {
-			if p.TapID == "" {
+			if p.ChatID == "" {
 				tx.DeletePing(p.From, p.To)
 			}
 		}
@@ -218,7 +218,7 @@ func (s *Server) handleRadarTap(w http.ResponseWriter, r *http.Request, userID s
 			return fail(429, "rate_limited", "that's a lot of taps for one hour")
 		}
 		theirs, ok := tx.Ping(req.UserID, userID)
-		if !ok || theirs.TapID != "" || now.Sub(theirs.CreatedAt) > s.cfg.PingTTL {
+		if !ok || theirs.ChatID != "" || now.Sub(theirs.CreatedAt) > s.cfg.PingTTL {
 			tx.PutPing(store.Ping{From: userID, To: req.UserID, DeviceID: req.DeviceID, CreatedAt: now})
 			return nil
 		}
@@ -226,9 +226,9 @@ func (s *Server) handleRadarTap(w http.ResponseWriter, r *http.Request, userID s
 		if err != nil {
 			return err
 		}
-		theirs.TapID = tp.ID
+		theirs.ChatID = tp.ID
 		tx.PutPing(theirs)
-		tx.PutPing(store.Ping{From: userID, To: req.UserID, DeviceID: req.DeviceID, CreatedAt: now, TapID: tp.ID})
+		tx.PutPing(store.Ping{From: userID, To: req.UserID, DeviceID: req.DeviceID, CreatedAt: now, ChatID: tp.ID})
 		matched = &tp
 		return nil
 	})
@@ -253,7 +253,7 @@ func (s *Server) handleRadarUntap(w http.ResponseWriter, r *http.Request, userID
 	other := r.PathValue("id")
 	err := s.st.Tx(func(tx store.Tx) error {
 		for _, k := range [][2]string{{userID, other}, {other, userID}} {
-			if p, ok := tx.Ping(k[0], k[1]); ok && p.TapID == "" {
+			if p, ok := tx.Ping(k[0], k[1]); ok && p.ChatID == "" {
 				tx.DeletePing(k[0], k[1])
 			}
 		}

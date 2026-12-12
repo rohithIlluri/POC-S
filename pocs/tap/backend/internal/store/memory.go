@@ -36,6 +36,8 @@ type Memory struct {
 	outbreak map[[2]string]time.Time  // (week, cell)
 	presence map[string]Presence
 	pings    map[[2]string]Ping // (from, to)
+	chats    map[string]Chat
+	messages map[string][]Message // by chat
 }
 
 type session struct {
@@ -50,7 +52,7 @@ func NewMemory() *Memory {
 		taps: map[string]Tap{}, tapByKey: map[string]string{}, edges: map[[2]string]Edge{},
 		meta: map[[2]string]EdgeMeta{}, blocks: map[[2]string]bool{}, events: map[string]Event{},
 		rounds: map[[2]string]PropsRound{}, players: map[[2]string]GamePlayer{}, relays: map[string]Relay{}, secrets: map[string]string{}, outbreak: map[[2]string]time.Time{},
-		presence: map[string]Presence{}, pings: map[[2]string]Ping{},
+		presence: map[string]Presence{}, pings: map[[2]string]Ping{}, chats: map[string]Chat{}, messages: map[string][]Message{},
 	}
 }
 
@@ -124,6 +126,11 @@ func (t *memTx) DeleteUser(id string) {
 	t.votes = slices.DeleteFunc(t.votes, func(v PropsVote) bool { return v.VoterID == id || v.PickedID == id })
 	t.attempts = slices.DeleteFunc(t.attempts, func(a Attempt) bool { return a.UserID == id })
 	delete(t.presence, id)
+	for cid, c := range t.chats {
+		if c.UserA == id || c.UserB == id {
+			t.DeleteChat(cid)
+		}
+	}
 	for k := range t.pings {
 		if k[0] == id || k[1] == id {
 			delete(t.pings, k)
@@ -199,6 +206,56 @@ func (t *memTx) PruneRadar(before time.Time) {
 	for k, p := range t.pings {
 		if p.CreatedAt.Before(before) {
 			delete(t.pings, k)
+		}
+	}
+}
+
+func (t *memTx) PutChat(c Chat) { t.chats[c.ID] = c }
+
+func (t *memTx) Chat(id string) (Chat, bool) { c, ok := t.chats[id]; return c, ok }
+
+func (t *memTx) OpenChatBetween(a, b string) (Chat, bool) {
+	a, b = Pair(a, b)
+	for _, c := range t.chats {
+		if c.UserA == a && c.UserB == b && c.ClosedBy == "" {
+			return c, true
+		}
+	}
+	return Chat{}, false
+}
+
+func (t *memTx) ChatsOf(userID string) []Chat {
+	var out []Chat
+	for _, c := range t.chats {
+		if (c.UserA == userID || c.UserB == userID) && c.ClosedBy == "" {
+			out = append(out, c)
+		}
+	}
+	slices.SortFunc(out, func(a, b Chat) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
+	return out
+}
+
+func (t *memTx) DeleteChat(id string) {
+	delete(t.chats, id)
+	delete(t.messages, id)
+}
+
+func (t *memTx) PutMessage(m Message) { t.messages[m.ChatID] = append(t.messages[m.ChatID], m) }
+
+func (t *memTx) Messages(chatID string, afterSeq int) []Message {
+	var out []Message
+	for _, m := range t.messages[chatID] {
+		if m.Seq > afterSeq {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (t *memTx) PruneChats(before time.Time) {
+	for id, c := range t.chats {
+		if !c.Kept && c.UpdatedAt.Before(before) {
+			t.DeleteChat(id)
 		}
 	}
 }
