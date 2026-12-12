@@ -1,4 +1,4 @@
-package protocol
+package geo
 
 import (
 	"math"

@@ -1,9 +1,6 @@
 // Command server is Tap's entry point on Vercel: the Go preset builds
-// cmd/server/main.go and sets PORT. Configure it with environment variables:
-//
-//	DATABASE_URL (or POSTGRES_URL)  Postgres; Vercel's Neon integration sets it
-//	TAP_ADMIN_TOKEN                  optional; turns on /admin.html
-//	TAP_RECEIPT_KEY                  optional; created in the database otherwise
+// cmd/server/main.go and sets PORT. DATABASE_URL (or POSTGRES_URL), which
+// Vercel's Neon integration sets, lets every instance share the switchboard.
 package main
 
 import (

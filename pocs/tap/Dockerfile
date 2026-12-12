@@ -1,10 +1,8 @@
-# Tap API + browser demo in one small static image.
+# Tap, the switchboard and the web app, in one small static image.
 #
 #   docker build -t tapd pocs/tap
-#   docker run -p 8080:8080 tapd -dev            # in-memory, demo at http://localhost:8080
-#
-# With Postgres (see deploy/README.md):
-#   docker run -p 8080:8080 -e DATABASE_URL=... -e TAP_ADMIN_TOKEN=... tapd
+#   docker run -p 8080:8080 tapd                          # in-memory, http://localhost:8080
+#   docker run -p 8080:8080 -e DATABASE_URL=... tapd      # several instances sharing Postgres
 
 FROM golang:1.24-alpine AS build
 WORKDIR /src

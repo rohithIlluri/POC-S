@@ -1,8 +1,7 @@
-// Command tapd runs the Tap API and serves the app at / and the two-phone
-// demo at /demo.html.
+// Command tapd runs Tap: the switchboard API and the web app at /.
 //
-//	go run ./backend/cmd/tapd -dev                       # in-memory, http://localhost:8080
-//	DATABASE_URL=postgres://… go run ./backend/cmd/tapd  # the receipt key is created in the database on first start
+//	go run ./backend/cmd/tapd                             # in-memory, http://localhost:8080
+//	DATABASE_URL=postgres://… go run ./backend/cmd/tapd   # shared by several instances
 package main
 
 import (
@@ -15,17 +14,10 @@ import (
 
 func main() {
 	addr := flag.String("addr", app.EnvOr("ADDR", ":"+app.EnvOr("PORT", "8080")), "listen address")
-	dev := flag.Bool("dev", false, "dev mode: print a generated admin token for /admin.html")
 	dbURL := flag.String("db", os.Getenv("DATABASE_URL"), "Postgres URL (empty: in-memory store)")
-	gen := flag.Bool("gen-secrets", false, "print a fresh TAP_RECEIPT_KEY as a shell export, then exit")
+	flag.Bool("dev", false, "ignored; kept so older run commands still work")
 	flag.Parse()
-	if *gen {
-		if err := app.GenSecrets(); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
-	if err := app.Run(app.Options{Addr: *addr, Dev: *dev, DBURL: *dbURL}); err != nil {
+	if err := app.Run(app.Options{Addr: *addr, DBURL: *dbURL}); err != nil {
 		log.Fatal(err)
 	}
 }

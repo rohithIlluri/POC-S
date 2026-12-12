@@ -40,7 +40,7 @@ jobs:
       - run: go vet ./...
       - name: tests on the in-memory store
         run: go test -race ./...
-      - name: tests on Postgres (store contract, server, e2e scenarios)
+      - name: tests on Postgres (store contract and switchboard)
         env:
           TAP_TEST_PG: postgres://postgres:postgres@localhost:5432/tap_test?sslmode=disable
         run: go test -race -count=1 ./...
@@ -53,18 +53,18 @@ jobs:
         run: docker build -t tapd:ci .
       - name: image starts, serves, and shuts down cleanly
         run: |
-          docker run -d --name tapd -p 8080:8080 tapd:ci -dev
+          docker run -d --name tapd -p 8080:8080 tapd:ci
           for i in $(seq 1 20); do curl -fs localhost:8080/healthz && break || sleep 0.5; done
           curl -fs localhost:8080/healthz
           docker stop tapd
           docker logs tapd 2>&1 | grep -q "stopped"
 
-  protocol-js:
+  web:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
           node-version: 22.x
-      - name: JS protocol matches the Go vectors
-        run: node web/protocol.test.mjs
+      - name: phone-side keys, sealing, geohash and Outbreak rules
+        run: node --test web/tap.test.mjs

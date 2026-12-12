@@ -1,0 +1,317 @@
+// Package relay is Tap's server: a switchboard that knows nobody.
+//
+// A phone is a key pair it made itself. Every request is signed with that
+// key, so the server can tell requests from the same phone apart without
+// accounts, passwords or any record of who anyone is. It does three things:
+//
+//   - Radar: a phone with its radar open says roughly where it is (a
+//     geohash-8 cell) and gets back the other phones near it. Presence is
+//     forgotten 30 seconds after the phone stops saying so.
+//   - Mail: phones send each other end-to-end encrypted envelopes. The
+//     server can't read them, empties each one the moment it's delivered,
+//     and deletes undelivered ones after ten minutes.
+//   - Reports: a phone several others report drops off the radar and can't
+//     send for 24 hours. Reports name only key fingerprints and are deleted
+//     after 24 hours.
+//
+// Everything else (names, people, chats, the Outbreak game) lives on the
+// phones.
+package relay
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"log"
+	"math"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/rohithIlluri/POC-S/pocs/tap/backend/internal/store"
+	"github.com/rohithIlluri/POC-S/pocs/tap/geo"
+)
+
+type Config struct {
+	Now    func() time.Time
+	Static fs.FS // the web app; nil serves only the API
+	Logf   func(format string, args ...any)
+
+	RadarM        float64       // how far the radar reaches
+	Fresh         time.Duration // presence older than this is off the radar
+	MailTTL       time.Duration // undelivered mail is deleted after this
+	MailPerMinute int           // envelopes one phone may send a minute
+	ReportWindow  time.Duration // reports count, and are kept, this long
+	ReportsToHide int           // distinct reporters that take a phone off the radar
+	MaxSkew       time.Duration // allowed clock difference on signed requests
+}
+
+func DefaultConfig() Config {
+	return Config{
+		Now: time.Now, Logf: log.Printf,
+		RadarM: 100, Fresh: 30 * time.Second, MailTTL: 10 * time.Minute, MailPerMinute: 60,
+		ReportWindow: 24 * time.Hour, ReportsToHide: 3, MaxSkew: time.Minute,
+	}
+}
+
+type Server struct {
+	cfg Config
+	st  store.Store
+	mux *http.ServeMux
+
+	forgetMu   sync.Mutex
+	lastForget time.Time
+}
+
+func New(cfg Config, st store.Store) *Server {
+	s := &Server{cfg: cfg, st: st, mux: http.NewServeMux()}
+	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
+	s.mux.HandleFunc("POST /v1/radar", s.signed(s.handleRadar))
+	s.mux.HandleFunc("DELETE /v1/radar", s.signed(s.handleRadarOff))
+	s.mux.HandleFunc("POST /v1/send", s.signed(s.handleSend))
+	s.mux.HandleFunc("POST /v1/inbox", s.signed(s.handleInbox))
+	s.mux.HandleFunc("POST /v1/report", s.signed(s.handleReport))
+	if cfg.Static != nil {
+		s.mux.Handle("GET /", http.FileServerFS(cfg.Static))
+	}
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.forgetOld()
+	s.mux.ServeHTTP(w, r)
+}
+
+// forgetOld deletes expired rows at most once a minute per instance. It runs
+// on requests rather than a timer because serverless instances sleep
+// between them.
+func (s *Server) forgetOld() {
+	now := s.cfg.Now()
+	s.forgetMu.Lock()
+	if now.Sub(s.lastForget) < time.Minute {
+		s.forgetMu.Unlock()
+		return
+	}
+	s.lastForget = now
+	s.forgetMu.Unlock()
+	if err := s.st.Tx(func(tx store.Tx) error {
+		tx.Forget(now.Add(-s.cfg.Fresh), now.Add(-s.cfg.MailTTL), now.Add(-s.cfg.ReportWindow))
+		return nil
+	}); err != nil {
+		s.cfg.Logf("forget: %v", err)
+	}
+}
+
+// ---- radar ----
+
+type person struct {
+	Device  string `json:"device"`
+	Name    string `json:"name"`
+	SignKey string `json:"sign_key"`
+	BoxKey  string `json:"box_key"`
+	Bind    string `json:"bind"`
+	Near    string `json:"near"` // here | nearby
+	dist    float64
+}
+
+const (
+	hereM        = 40 // closer than this reads as "here" (geohash-8 cells are about 38 m wide)
+	metresPerDeg = 111_320.0
+)
+
+func (s *Server) handleRadar(w http.ResponseWriter, r *http.Request, c caller) {
+	var req struct {
+		Name    string `json:"name"`
+		Geohash string `json:"geohash"`
+		BoxKey  string `json:"box_key"`
+		Bind    string `json:"bind"`
+	}
+	if err := json.Unmarshal(c.body, &req); err != nil {
+		writeErr(w, fail(400, "bad_json", "request body must be JSON"))
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	switch {
+	case name == "" || utf8.RuneCountInString(name) > 40:
+		writeErr(w, fail(400, "bad_name", "your name needs 1–40 characters"))
+		return
+	case len(req.Geohash) != 8 || !geo.IsGeohash(req.Geohash):
+		writeErr(w, fail(400, "bad_geohash", "geohash must be 8 geohash characters"))
+		return
+	case !validKey(req.BoxKey) || !verify(c.key, req.BoxKey, req.Bind):
+		writeErr(w, fail(400, "bad_box_key", "box_key must be a P-256 key signed by your signing key"))
+		return
+	}
+	var people []person
+	err := s.st.Tx(func(tx store.Tx) error {
+		now := s.cfg.Now()
+		if s.hidden(tx, c.device, now) {
+			return fail(403, "hidden", "several people reported this phone; it's off the radar for a day")
+		}
+		lat, lon := geo.GeohashCenter(req.Geohash)
+		me := store.Presence{Device: c.device, SignKey: c.keyB64, BoxKey: req.BoxKey, Bind: req.Bind, Name: name,
+			Geohash: req.Geohash, Lat: lat, Lon: lon, UpdatedAt: now}
+		tx.PutPresence(me)
+		people = s.nearby(tx, me, now)
+		return nil
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"people": people})
+}
+
+func (s *Server) nearby(tx store.Tx, me store.Presence, now time.Time) []person {
+	dLat := s.cfg.RadarM / metresPerDeg
+	dLon := s.cfg.RadarM / (metresPerDeg * math.Max(math.Cos(me.Lat*math.Pi/180), 0.01))
+	out := []person{}
+	for _, p := range tx.PresenceNear(me.Lat-dLat, me.Lat+dLat, me.Lon-dLon, me.Lon+dLon, now.Add(-s.cfg.Fresh)) {
+		d := geo.GeohashDistanceM(me.Geohash, p.Geohash)
+		if p.Device == me.Device || d > s.cfg.RadarM || s.hidden(tx, p.Device, now) {
+			continue
+		}
+		near := "nearby"
+		if d <= hereM {
+			near = "here"
+		}
+		out = append(out, person{Device: p.Device, Name: p.Name, SignKey: p.SignKey, BoxKey: p.BoxKey, Bind: p.Bind, Near: near, dist: d})
+	}
+	// Closest first.
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j].dist < out[j-1].dist; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}
+
+func (s *Server) hidden(tx store.Tx, device string, now time.Time) bool {
+	return tx.Reporters(device, now.Add(-s.cfg.ReportWindow)) >= s.cfg.ReportsToHide
+}
+
+func (s *Server) handleRadarOff(w http.ResponseWriter, _ *http.Request, c caller) {
+	if err := s.st.Tx(func(tx store.Tx) error { tx.DeletePresence(c.device); return nil }); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"visible": false})
+}
+
+// ---- mail ----
+
+const maxPayload = 12 << 10
+
+func (s *Server) handleSend(w http.ResponseWriter, r *http.Request, c caller) {
+	var req struct {
+		To      string `json:"to"`
+		Payload string `json:"payload"`
+	}
+	if err := json.Unmarshal(c.body, &req); err != nil {
+		writeErr(w, fail(400, "bad_json", "request body must be JSON"))
+		return
+	}
+	if !validDevice(req.To) || req.To == c.device {
+		writeErr(w, fail(400, "bad_recipient", "to must be another phone's device id"))
+		return
+	}
+	if req.Payload == "" || len(req.Payload) > maxPayload {
+		writeErr(w, fail(400, "bad_payload", "payload must be 1 to %d bytes", maxPayload))
+		return
+	}
+	err := s.st.Tx(func(tx store.Tx) error {
+		now := s.cfg.Now()
+		if s.hidden(tx, c.device, now) {
+			return fail(403, "hidden", "several people reported this phone; it can't send for a day")
+		}
+		if tx.SentSince(c.device, now.Add(-time.Minute)) >= s.cfg.MailPerMinute {
+			return fail(429, "rate_limited", "slow down a little")
+		}
+		tx.PutMail(store.Mail{To: req.To, From: c.device, FromKey: c.keyB64, Payload: req.Payload, CreatedAt: now})
+		return nil
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"sent": true})
+}
+
+type delivered struct {
+	From    string    `json:"from"`
+	FromKey string    `json:"from_key"`
+	Payload string    `json:"payload"`
+	At      time.Time `json:"at"`
+}
+
+func (s *Server) handleInbox(w http.ResponseWriter, _ *http.Request, c caller) {
+	out := []delivered{}
+	err := s.st.Tx(func(tx store.Tx) error {
+		for _, m := range tx.TakeMail(c.device) {
+			out = append(out, delivered{From: m.From, FromKey: m.FromKey, Payload: m.Payload, At: m.CreatedAt})
+		}
+		return nil
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"mail": out})
+}
+
+// ---- reports ----
+
+func (s *Server) handleReport(w http.ResponseWriter, _ *http.Request, c caller) {
+	var req struct {
+		About string `json:"about"`
+	}
+	if err := json.Unmarshal(c.body, &req); err != nil || !validDevice(req.About) || req.About == c.device {
+		writeErr(w, fail(400, "bad_report", "about must be another phone's device id"))
+		return
+	}
+	if err := s.st.Tx(func(tx store.Tx) error { tx.PutReport(c.device, req.About, s.cfg.Now()); return nil }); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"reported": true})
+}
+
+// ---- plumbing ----
+
+type apiError struct {
+	status int
+	Code   string `json:"code"`
+	Msg    string `json:"error"`
+}
+
+func (e *apiError) Error() string { return e.Code + ": " + e.Msg }
+
+func fail(status int, code, format string, args ...any) *apiError {
+	return &apiError{status: status, Code: code, Msg: sprintf(format, args...)}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, err error) {
+	var ae *apiError
+	if !errors.As(err, &ae) {
+		ae = &apiError{status: 500, Code: "internal", Msg: "something went wrong"}
+	}
+	writeJSON(w, ae.status, ae)
+}
+
+func readBody(r *http.Request) ([]byte, error) {
+	b, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, maxPayload+4<<10))
+	if err != nil {
+		return nil, fail(413, "too_large", "request body is too large")
+	}
+	return b, nil
+}

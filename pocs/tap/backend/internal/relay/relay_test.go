@@ -1,0 +1,308 @@
+package relay_test
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/rohithIlluri/POC-S/pocs/tap/backend/internal/relay"
+	"github.com/rohithIlluri/POC-S/pocs/tap/backend/internal/store/storetest"
+	"github.com/rohithIlluri/POC-S/pocs/tap/geo"
+)
+
+var b64 = base64.RawURLEncoding
+
+// Spots around the Gateway Arch: arch and steps are about 35 m apart (one
+// geohash-8 cell over), the lawn about 75 m, and far away 3 km.
+var (
+	atArch  = geo.Geohash(38.62470, -90.18480, 8)
+	atSteps = geo.Geohash(38.62490, -90.18470, 8)
+	atLawn  = geo.Geohash(38.62540, -90.18480, 8)
+	farAway = geo.Geohash(38.65000, -90.20000, 8)
+)
+
+type clock struct {
+	mu  sync.Mutex
+	off time.Duration
+}
+
+func (c *clock) Now() time.Time          { c.mu.Lock(); defer c.mu.Unlock(); return time.Now().Add(c.off) }
+func (c *clock) Advance(d time.Duration) { c.mu.Lock(); c.off += d; c.mu.Unlock() }
+
+func newServer(t *testing.T, c *clock, mutate func(*relay.Config)) *httptest.Server {
+	t.Helper()
+	cfg := relay.DefaultConfig()
+	cfg.Logf = t.Logf
+	if c != nil {
+		cfg.Now = c.Now
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	ts := httptest.NewServer(relay.New(cfg, storetest.New(t)))
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+// phone is a test client that signs its requests like the web app does.
+type phone struct {
+	t      *testing.T
+	base   string
+	name   string
+	key    *ecdsa.PrivateKey
+	keyB64 string
+	box    string // a public key for the radar; tests never decrypt
+	bind   string
+	device string
+	clock  func() time.Time
+}
+
+func pub(k *ecdsa.PrivateKey) string {
+	raw := make([]byte, 65)
+	raw[0] = 4
+	k.X.FillBytes(raw[1:33])
+	k.Y.FillBytes(raw[33:])
+	return b64.EncodeToString(raw)
+}
+
+func (p *phone) sign(msg string) string {
+	h := sha256.Sum256([]byte(msg))
+	r, s, err := ecdsa.Sign(rand.Reader, p.key, h[:])
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return b64.EncodeToString(sig)
+}
+
+func newPhone(t *testing.T, ts *httptest.Server, name string) *phone {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	boxKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	p := &phone{t: t, base: ts.URL, name: name, key: key, keyB64: pub(key), box: pub(boxKey), clock: time.Now}
+	p.bind = p.sign(p.box)
+	p.device = relay.DeviceID(p.keyB64)
+	return p
+}
+
+type apiErr struct {
+	Status int
+	Code   string `json:"code"`
+}
+
+func (e *apiErr) Error() string { return fmt.Sprintf("%d %s", e.Status, e.Code) }
+
+func (p *phone) do(method, path string, body, out any) error {
+	var raw []byte
+	if body != nil {
+		raw, _ = json.Marshal(body)
+	}
+	req, _ := http.NewRequest(method, p.base+path, bytes.NewReader(raw))
+	ms := strconv.FormatInt(p.clock().UnixMilli(), 10)
+	sum := sha256.Sum256(raw)
+	req.Header.Set("X-Tap-Key", p.keyB64)
+	req.Header.Set("X-Tap-Time", ms)
+	req.Header.Set("X-Tap-Sig", p.sign(method+"\n"+path+"\n"+ms+"\n"+b64.EncodeToString(sum[:])))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		e := &apiErr{Status: res.StatusCode}
+		_ = json.NewDecoder(res.Body).Decode(e)
+		return e
+	}
+	if out != nil {
+		return json.NewDecoder(res.Body).Decode(out)
+	}
+	return nil
+}
+
+type person struct {
+	Device, Name, Near string
+	SignKey            string `json:"sign_key"`
+	BoxKey             string `json:"box_key"`
+	Bind               string
+}
+
+func (p *phone) radar(gh string) []person {
+	p.t.Helper()
+	var v struct{ People []person }
+	if err := p.do("POST", "/v1/radar", map[string]string{"name": p.name, "geohash": gh, "box_key": p.box, "bind": p.bind}, &v); err != nil {
+		p.t.Fatalf("%s radar: %v", p.name, err)
+	}
+	return v.People
+}
+
+func (p *phone) send(to *phone, payload string) error {
+	return p.do("POST", "/v1/send", map[string]string{"to": to.device, "payload": payload}, nil)
+}
+
+type mail struct {
+	From    string
+	FromKey string `json:"from_key"`
+	Payload string
+}
+
+func (p *phone) inbox() []mail {
+	p.t.Helper()
+	var v struct{ Mail []mail }
+	if err := p.do("POST", "/v1/inbox", nil, &v); err != nil {
+		p.t.Fatalf("%s inbox: %v", p.name, err)
+	}
+	return v.Mail
+}
+
+func wantCode(t *testing.T, err error, code string) {
+	t.Helper()
+	if e, ok := err.(*apiErr); !ok || e.Code != code {
+		t.Fatalf("want %s, got %v", code, err)
+	}
+}
+
+func find(people []person, p *phone) *person {
+	for i := range people {
+		if people[i].Device == p.device {
+			return &people[i]
+		}
+	}
+	return nil
+}
+
+func TestRadarShowsWhoIsNearby(t *testing.T) {
+	c := &clock{}
+	ts := newServer(t, c, nil)
+	a, b, l, far := newPhone(t, ts, "Ada"), newPhone(t, ts, "Ben"), newPhone(t, ts, "Lee"), newPhone(t, ts, "Far")
+	for _, p := range []*phone{a, b, l, far} {
+		p.clock = c.Now
+	}
+	b.radar(atSteps)
+	l.radar(atLawn)
+	far.radar(farAway)
+	got := a.radar(atArch)
+	if len(got) != 2 || got[0].Device != b.device || got[0].Near != "here" || got[1].Device != l.device || got[1].Near != "nearby" {
+		t.Fatalf("Ada's radar: %+v", got)
+	}
+	if got[0].Name != "Ben" || got[0].SignKey != b.keyB64 || got[0].BoxKey != b.box || got[0].Bind != b.bind {
+		t.Fatalf("Ben's card should carry his keys: %+v", got[0])
+	}
+	// Closing the radar takes you off at once; going quiet takes 30 s.
+	if err := b.do("DELETE", "/v1/radar", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.Advance(31 * time.Second)
+	if got := a.radar(atArch); len(got) != 0 {
+		t.Fatalf("Ben closed and Lee went quiet: %+v", got)
+	}
+}
+
+func TestRequestsMustBeSigned(t *testing.T) {
+	ts := newServer(t, nil, nil)
+	a := newPhone(t, ts, "Ada")
+	res, _ := http.Post(ts.URL+"/v1/inbox", "application/json", nil)
+	if res.StatusCode != 401 {
+		t.Fatalf("unsigned: %d", res.StatusCode)
+	}
+	// A signature from another key.
+	b := newPhone(t, ts, "Ben")
+	b.keyB64 = a.keyB64
+	if err := b.do("POST", "/v1/inbox", nil, nil); err == nil {
+		t.Fatal("a forged signature was accepted")
+	}
+	// An old request.
+	a.clock = func() time.Time { return time.Now().Add(-2 * time.Minute) }
+	wantCode(t, a.do("POST", "/v1/inbox", nil, nil), "clock")
+	a.clock = time.Now
+	// A box key not signed by the caller.
+	err := a.do("POST", "/v1/radar", map[string]string{"name": "Ada", "geohash": atArch, "box_key": a.box, "bind": newPhone(t, ts, "x").bind}, nil)
+	wantCode(t, err, "bad_box_key")
+	wantCode(t, a.do("POST", "/v1/radar", map[string]string{"name": "  ", "geohash": atArch, "box_key": a.box, "bind": a.bind}, nil), "bad_name")
+	wantCode(t, a.do("POST", "/v1/radar", map[string]string{"name": "Ada", "geohash": "9yzg", "box_key": a.box, "bind": a.bind}, nil), "bad_geohash")
+}
+
+func TestMailIsDeliveredOnceAndNeverKept(t *testing.T) {
+	c := &clock{}
+	ts := newServer(t, c, nil)
+	a, b := newPhone(t, ts, "Ada"), newPhone(t, ts, "Ben")
+	a.clock, b.clock = c.Now, c.Now
+	if err := a.send(b, "sealed-1"); err != nil {
+		t.Fatal(err)
+	}
+	a.send(b, "sealed-2")
+	got := b.inbox()
+	if len(got) != 2 || got[0].Payload != "sealed-1" || got[1].Payload != "sealed-2" || got[0].From != a.device || got[0].FromKey != a.keyB64 {
+		t.Fatalf("Ben's mail: %+v", got)
+	}
+	if again := b.inbox(); len(again) != 0 {
+		t.Fatalf("mail delivered twice: %+v", again)
+	}
+	if got := a.inbox(); len(got) != 0 {
+		t.Fatalf("Ada got mail: %+v", got)
+	}
+	// Undelivered mail is gone after ten minutes.
+	a.send(b, "late")
+	c.Advance(11 * time.Minute)
+	a.radar(atArch) // any request lets the server forget
+	if got := b.inbox(); len(got) != 0 {
+		t.Fatalf("ten-minute-old mail delivered: %+v", got)
+	}
+	wantCode(t, a.do("POST", "/v1/send", map[string]string{"to": a.device, "payload": "x"}, nil), "bad_recipient")
+	wantCode(t, a.do("POST", "/v1/send", map[string]string{"to": b.device, "payload": ""}, nil), "bad_payload")
+}
+
+func TestSendingIsRateLimited(t *testing.T) {
+	ts := newServer(t, nil, func(cfg *relay.Config) { cfg.MailPerMinute = 3 })
+	a, b := newPhone(t, ts, "Ada"), newPhone(t, ts, "Ben")
+	for i := 0; i < 3; i++ {
+		if err := a.send(b, "hi"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantCode(t, a.send(b, "hi"), "rate_limited")
+}
+
+func TestReportedPhonesDropOffTheRadar(t *testing.T) {
+	c := &clock{}
+	ts := newServer(t, c, nil)
+	z := newPhone(t, ts, "Zed")
+	a := newPhone(t, ts, "Ada")
+	reporters := []*phone{newPhone(t, ts, "R1"), newPhone(t, ts, "R2"), newPhone(t, ts, "R3")}
+	for _, p := range append(reporters, z, a) {
+		p.clock = c.Now
+	}
+	z.radar(atSteps)
+	if find(a.radar(atArch), z) == nil {
+		t.Fatal("Zed should be on Ada's radar")
+	}
+	for i, r := range reporters {
+		if err := r.do("POST", "/v1/report", map[string]string{"about": z.device}, nil); err != nil {
+			t.Fatal(err)
+		}
+		r.do("POST", "/v1/report", map[string]string{"about": z.device}, nil) // repeats count once
+		if visible := find(a.radar(atArch), z) != nil; visible != (i < 2) {
+			t.Fatalf("after %d reporters Zed visible = %v", i+1, visible)
+		}
+	}
+	wantCode(t, z.do("POST", "/v1/radar", map[string]string{"name": "Zed", "geohash": atSteps, "box_key": z.box, "bind": z.bind}, nil), "hidden")
+	wantCode(t, z.send(a, "hi"), "hidden")
+	wantCode(t, a.do("POST", "/v1/report", map[string]string{"about": a.device}, nil), "bad_report")
+	// A day later the reports are gone.
+	c.Advance(25 * time.Hour)
+	z.radar(atSteps)
+	if find(a.radar(atArch), z) == nil {
+		t.Fatal("Zed should be back after a day")
+	}
+}
