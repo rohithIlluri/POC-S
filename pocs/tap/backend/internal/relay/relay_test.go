@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/rohithIlluri/POC-S/pocs/tap/backend/internal/relay"
@@ -328,5 +329,25 @@ func TestResponsesAreLockedDownAndNeverCached(t *testing.T) {
 	res.Body.Close()
 	if res.Header.Get("Cache-Control") != "no-store" {
 		t.Errorf("API answers must never be cached, got %q", res.Header.Get("Cache-Control"))
+	}
+}
+
+func TestAppFilesRevalidateWithETag(t *testing.T) {
+	cfg := relay.DefaultConfig()
+	cfg.Static = fstest.MapFS{"index.html": {Data: []byte("<h1>tap</h1>")}, "app.js": {Data: []byte("1")}}
+	srv := httptest.NewServer(relay.New(cfg, storetest.New(t)))
+	defer srv.Close()
+	res, _ := http.Get(srv.URL + "/app.js")
+	tag := res.Header.Get("ETag")
+	res.Body.Close()
+	if tag == "" || res.Header.Get("Cache-Control") != "no-cache" {
+		t.Fatalf("want an ETag and no-cache, got %q %q", tag, res.Header.Get("Cache-Control"))
+	}
+	req, _ := http.NewRequest("GET", srv.URL+"/app.js", nil)
+	req.Header.Set("If-None-Match", tag)
+	res, _ = http.DefaultClient.Do(req)
+	res.Body.Close()
+	if res.StatusCode != 304 {
+		t.Fatalf("unchanged file: want 304, got %d", res.StatusCode)
 	}
 }

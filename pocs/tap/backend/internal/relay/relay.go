@@ -78,7 +78,7 @@ func New(cfg Config, st store.Store) *Server {
 	s.mux.HandleFunc("POST /v1/inbox", s.signed(s.handleInbox))
 	s.mux.HandleFunc("POST /v1/report", s.signed(s.handleReport))
 	if cfg.Static != nil {
-		s.mux.Handle("GET /", http.FileServerFS(cfg.Static))
+		s.mux.Handle("GET /", newStatic(cfg.Static))
 	}
 	return s
 }
@@ -150,19 +150,19 @@ func (s *Server) handleRadar(w http.ResponseWriter, r *http.Request, c caller) {
 		Bind    string `json:"bind"`
 	}
 	if err := json.Unmarshal(c.body, &req); err != nil {
-		writeErr(w, fail(400, "bad_json", "request body must be JSON"))
+		s.writeErr(w, fail(400, "bad_json", "request body must be JSON"))
 		return
 	}
 	name := strings.TrimSpace(req.Name)
 	switch {
 	case name == "" || utf8.RuneCountInString(name) > 40:
-		writeErr(w, fail(400, "bad_name", "your name needs 1–40 characters"))
+		s.writeErr(w, fail(400, "bad_name", "your name needs 1–40 characters"))
 		return
 	case len(req.Geohash) != 8 || !geo.IsGeohash(req.Geohash):
-		writeErr(w, fail(400, "bad_geohash", "geohash must be 8 geohash characters"))
+		s.writeErr(w, fail(400, "bad_geohash", "geohash must be 8 geohash characters"))
 		return
 	case !validKey(req.BoxKey) || !verify(c.key, req.BoxKey, req.Bind):
-		writeErr(w, fail(400, "bad_box_key", "box_key must be a P-256 key signed by your signing key"))
+		s.writeErr(w, fail(400, "bad_box_key", "box_key must be a P-256 key signed by your signing key"))
 		return
 	}
 	var people []person
@@ -179,7 +179,7 @@ func (s *Server) handleRadar(w http.ResponseWriter, r *http.Request, c caller) {
 		return nil
 	})
 	if err != nil {
-		writeErr(w, err)
+		s.writeErr(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"people": people})
@@ -215,7 +215,7 @@ func (s *Server) hidden(tx store.Tx, device string, now time.Time) bool {
 
 func (s *Server) handleRadarOff(w http.ResponseWriter, _ *http.Request, c caller) {
 	if err := s.st.Tx(func(tx store.Tx) error { tx.DeletePresence(c.device); return nil }); err != nil {
-		writeErr(w, err)
+		s.writeErr(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"visible": false})
@@ -231,15 +231,15 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request, c caller) {
 		Payload string `json:"payload"`
 	}
 	if err := json.Unmarshal(c.body, &req); err != nil {
-		writeErr(w, fail(400, "bad_json", "request body must be JSON"))
+		s.writeErr(w, fail(400, "bad_json", "request body must be JSON"))
 		return
 	}
 	if !validDevice(req.To) || req.To == c.device {
-		writeErr(w, fail(400, "bad_recipient", "to must be another phone's device id"))
+		s.writeErr(w, fail(400, "bad_recipient", "to must be another phone's device id"))
 		return
 	}
 	if req.Payload == "" || len(req.Payload) > maxPayload {
-		writeErr(w, fail(400, "bad_payload", "payload must be 1 to %d bytes", maxPayload))
+		s.writeErr(w, fail(400, "bad_payload", "payload must be 1 to %d bytes", maxPayload))
 		return
 	}
 	err := s.st.Tx(func(tx store.Tx) error {
@@ -254,7 +254,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request, c caller) {
 		return nil
 	})
 	if err != nil {
-		writeErr(w, err)
+		s.writeErr(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"sent": true})
@@ -276,7 +276,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, _ *http.Request, c caller) {
 		return nil
 	})
 	if err != nil {
-		writeErr(w, err)
+		s.writeErr(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"mail": out})
@@ -289,11 +289,11 @@ func (s *Server) handleReport(w http.ResponseWriter, _ *http.Request, c caller) 
 		About string `json:"about"`
 	}
 	if err := json.Unmarshal(c.body, &req); err != nil || !validDevice(req.About) || req.About == c.device {
-		writeErr(w, fail(400, "bad_report", "about must be another phone's device id"))
+		s.writeErr(w, fail(400, "bad_report", "about must be another phone's device id"))
 		return
 	}
 	if err := s.st.Tx(func(tx store.Tx) error { tx.PutReport(c.device, req.About, s.cfg.Now()); return nil }); err != nil {
-		writeErr(w, err)
+		s.writeErr(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"reported": true})
@@ -320,10 +320,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func writeErr(w http.ResponseWriter, err error) {
+func (s *Server) writeErr(w http.ResponseWriter, err error) {
 	var ae *apiError
 	if !errors.As(err, &ae) {
-		ae = &apiError{status: 500, Code: "internal", Msg: "something went wrong"}
+		// The database is busy or away. Say so, log why, and tell the phone to
+		// try again shortly: it resends on its own, so nothing is lost.
+		s.cfg.Logf("store: %v", err)
+		w.Header().Set("Retry-After", "2")
+		ae = &apiError{status: 503, Code: "busy", Msg: "busy for a moment, try again"}
 	}
 	writeJSON(w, ae.status, ae)
 }
