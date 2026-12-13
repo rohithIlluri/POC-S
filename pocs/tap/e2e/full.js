@@ -637,6 +637,41 @@ async function scenario(name, fn) {
     check('whole database is just presence, mail, reports (+ migrations)', rows("select table_name from information_schema.tables where table_schema='public' order by 1").join(',') === 'mail,presence,reports,schema_migrations');
   });
 
+  await scenario('14. Fast and sturdy: caching, no signal, and a connection that hangs', async () => {
+    const ada = await phone('Ada', L(20), LON), ben = await phone('Ben', L(20) + 0.0002, LON);
+    // a second look at the app files costs a 304 with no body
+    const first = await fetch(BASES[0] + 'app.js');
+    const tag = first.headers.get('etag');
+    const again = await fetch(BASES[0] + 'app.js', { headers: { 'If-None-Match': tag } });
+    check('app files carry an ETag and an unchanged file answers 304', !!tag && again.status === 304);
+    check('API replies are never cached', (ada.headers.find(Boolean) || {})['cache-control'] === 'no-store' || ada.headers.length === 0);
+    // the service worker keeps the app's own files so it opens with no signal
+    await ada.page.evaluate(() => navigator.serviceWorker.ready.then(() => true));
+    await ada.page.reload();
+    await ada.page.waitForSelector('text=Turn on radar');
+    ada.expectErrors = true;
+    await ada.ctx.setOffline(true);
+    await ada.page.reload();
+    await ada.page.waitForSelector('text=Turn on radar', { timeout: 15000 });
+    check('with no signal the app still opens, with this phone’s own data', true);
+    await ada.ctx.setOffline(false);
+    check('the service worker stored only app files, nothing from /v1/', await ada.page.evaluate(async () => {
+      const keys = [];
+      for (const n of await caches.keys()) for (const r of await (await caches.open(n)).keys()) keys.push(new URL(r.url).pathname);
+      return keys.length > 0 && keys.every((k) => !k.startsWith('/v1/'));
+    }));
+    // a connection that accepts the request and never answers must not freeze the phone
+    await on(ada); await on(ben);
+    await startChat(ada, ben);
+    ben.expectErrors = true;
+    await ben.page.route('**/v1/inbox', () => { /* never answers */ });
+    await say(ada, 'zebra after the hang');
+    await ben.page.waitForTimeout(12000); // longer than the 10 s give-up
+    await ben.page.unroute('**/v1/inbox');
+    await bubble(ben, 'zebra after the hang').waitFor({ timeout: 45000 });
+    check('after a request hangs, the phone gives up, tries again and the message arrives', true);
+  });
+
   // final accounting
   current = 'Final';
   console.log('\n▶ Final: what is left on the server');

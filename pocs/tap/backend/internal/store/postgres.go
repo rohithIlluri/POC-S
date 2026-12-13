@@ -28,7 +28,21 @@ type Postgres struct {
 
 // OpenPostgres connects and applies any pending migrations.
 func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, err
+	}
+	// Many small serverless instances share one database, so each keeps few
+	// connections, lets idle ones go, and never lets one query hang a request.
+	cfg.MaxConns = 4
+	cfg.MaxConnIdleTime = 30 * time.Second
+	cfg.HealthCheckPeriod = 15 * time.Second
+	cfg.ConnConfig.ConnectTimeout = 5 * time.Second
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = "5000"
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +116,8 @@ func (e *DBError) Error() string { return "database: " + e.Err.Error() }
 func (e *DBError) Unwrap() error { return e.Err }
 
 func (p *Postgres) Tx(fn func(Tx) error) error {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
 	for attempt := 0; ; attempt++ {
 		err := p.once(ctx, fn)
 		if !retryable(err) || attempt >= p.maxRetries {

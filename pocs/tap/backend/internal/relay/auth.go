@@ -36,24 +36,24 @@ func (s *Server) signed(h func(http.ResponseWriter, *http.Request, caller)) http
 	return func(w http.ResponseWriter, r *http.Request) {
 		body, err := readBody(r)
 		if err != nil {
-			writeErr(w, err)
+			s.writeErr(w, err)
 			return
 		}
 		keyB64 := r.Header.Get("X-Tap-Key")
 		key, err := parseKey(keyB64)
 		if err != nil {
-			writeErr(w, fail(401, "bad_key", "X-Tap-Key must be a P-256 public key"))
+			s.writeErr(w, fail(401, "bad_key", "X-Tap-Key must be a P-256 public key"))
 			return
 		}
 		ms, err := strconv.ParseInt(r.Header.Get("X-Tap-Time"), 10, 64)
 		if err != nil || absDur(s.cfg.Now().Sub(time.UnixMilli(ms))) > s.cfg.MaxSkew {
-			writeErr(w, fail(401, "clock", "X-Tap-Time is missing or this phone's clock is off"))
+			s.writeErr(w, fail(401, "clock", "X-Tap-Time is missing or this phone's clock is off"))
 			return
 		}
 		sum := sha256.Sum256(body)
 		msg := r.Method + "\n" + r.URL.RequestURI() + "\n" + strconv.FormatInt(ms, 10) + "\n" + b64.EncodeToString(sum[:])
 		if !verifyWith(key, msg, r.Header.Get("X-Tap-Sig")) {
-			writeErr(w, fail(401, "bad_signature", "the request signature doesn't match"))
+			s.writeErr(w, fail(401, "bad_signature", "the request signature doesn't match"))
 			return
 		}
 		h(w, r, caller{device: DeviceID(keyB64), key: key, keyB64: keyB64, body: body})

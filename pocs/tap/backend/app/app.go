@@ -46,7 +46,8 @@ func Run(o Options) error {
 		log.Print("store: in-memory, for a single instance")
 	}
 
-	hs := &http.Server{Addr: o.Addr, Handler: relay.New(cfg, st), ReadHeaderTimeout: 5 * time.Second}
+	hs := &http.Server{Addr: o.Addr, Handler: relay.New(cfg, st), ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Printf("tap listening on %s", o.Addr)
 	errc := make(chan error, 1)
 	go func() {

@@ -16,6 +16,8 @@ import { geohash } from './geo.js';
 const RADAR_MS = 4000;
 const INBOX_MS = 2000;
 const INBOX_HIDDEN_MS = 10000;
+const INBOX_SLOWEST_MS = 30000; // when the server can't be reached, wait longer each time, up to this
+const REQUEST_MS = 10000;
 const ASK_EXPIRES_MS = 10 * 60 * 1000; // the server drops undelivered mail after 10 minutes
 const MAX_TEXT = 500;
 const MAX_NAME = 40;
@@ -97,7 +99,16 @@ async function api(method, path, body) {
   for (let attempt = 0; ; attempt++) {
     const headers = await signRequest(S.me, method, path, raw, Date.now() + S.clockOffset);
     if (raw) headers['Content-Type'] = 'application/json';
-    const res = await fetch(path, { method, headers, body: raw || undefined });
+    // A request that never answers (a dead connection on the move) must not
+    // freeze the inbox, so every request gives up after 10 seconds.
+    const ctl = new AbortController();
+    const giveUp = setTimeout(() => ctl.abort(), REQUEST_MS);
+    let res;
+    try {
+      res = await fetch(path, { method, headers, body: raw || undefined, signal: ctl.signal });
+    } finally {
+      clearTimeout(giveUp);
+    }
     const data = await res.json().catch(() => ({}));
     if (res.ok) return data;
     const date = Date.parse(res.headers.get('Date') || '');
@@ -213,7 +224,7 @@ function stopRadar(tellServer = true) {
 
 let radarBusy = false;
 async function radarTick() {
-  if (!S.radar.on || !S.radar.gh || radarBusy || S.elsewhere) return;
+  if (!S.radar.on || !S.radar.gh || radarBusy || S.elsewhere || document.hidden) return;
   radarBusy = true;
   try {
     const res = await api('POST', '/v1/radar', { name: S.me.name, geohash: S.radar.gh, box_key: S.me.boxPub, bind: S.me.bind });
@@ -240,11 +251,13 @@ const onRadar = (device) => S.radar.people.find((x) => x.device === device);
 // ---- inbox ----
 
 let inboxBusy = false;
+let inboxFails = 0;
 async function inboxTick() {
   if (inboxBusy || !S.me || S.elsewhere) return;
   inboxBusy = true;
   let got = false;
   let received = 0;
+  let failed = false;
   const acks = new Map(); // device -> { device, boxKey, ids }
   try {
     const { mail } = await api('POST', '/v1/inbox');
@@ -252,7 +265,8 @@ async function inboxTick() {
     for (const m of mail || []) {
       try { got = (await receive(m, acks)) || got; } catch { /* one bad envelope can't cost us the rest */ }
     }
-  } catch { /* offline or busy; try again soon */ }
+  } catch { failed = true; /* offline or busy; try again, a little slower each time */ }
+  inboxFails = failed ? inboxFails + 1 : 0;
   if (received) await saveNow(); // keep it before telling them we have it
   for (const a of acks.values()) sendQuietly(a, { t: 'ack', ids: a.ids.slice(0, 100) });
   if (await retryTick()) save();
@@ -263,7 +277,11 @@ async function inboxTick() {
 let loopGen = 0;
 function inboxLoop(gen = ++loopGen) {
   if (gen !== loopGen || S.elsewhere) return;
-  inboxTick().finally(() => setTimeout(() => inboxLoop(gen), document.hidden ? INBOX_HIDDEN_MS : INBOX_MS));
+  inboxTick().finally(() => {
+    const base = document.hidden ? INBOX_HIDDEN_MS : INBOX_MS;
+    const wait = Math.min(base * 2 ** Math.min(inboxFails, 5), Math.max(base, INBOX_SLOWEST_MS));
+    setTimeout(() => inboxLoop(gen), wait);
+  });
 }
 
 const talking = (p) => !!p && (p.state === 'chat' || p.state === 'connected');
@@ -1114,6 +1132,13 @@ async function start() {
   }, 60000);
 }
 
+// Back online: don't wait out the slow-down.
+window.addEventListener('online', () => {
+  if (!S.me || S.elsewhere) return;
+  inboxFails = 0;
+  inboxTick();
+  radarTick();
+});
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !S.elsewhere) inboxTick(); });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
@@ -1125,3 +1150,8 @@ document.addEventListener('keydown', (e) => {
   render();
 });
 boot();
+
+// The app opens even with no signal, and quicker on a slow one: the app's own
+// files are kept on the phone and used when the network is slow or gone.
+// Nothing else is stored, and the files are re-fetched whenever they change.
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
