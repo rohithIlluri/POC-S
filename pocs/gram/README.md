@@ -51,8 +51,33 @@ npm test           # unit: parser, food data, targets, storage, barcode mapping
 npm run e2e        # end-to-end in headless Chromium (needs `playwright`)
 ```
 
-No dependencies and no build step — `web/` is the whole app. Deploy that folder to any
-static host (a `vercel.json` with matching security headers is included).
+No dependencies and no build step — `web/` is the whole app.
+
+## Deploy on Vercel (Git)
+
+One-time setup, in the Vercel dashboard:
+
+1. **Add New… → Project → Import** `rohithIlluri/POC-S`.
+2. **Root Directory:** `pocs/gram` (click *Edit* next to it). Framework preset: *Other*.
+   Leave build/install/output empty — [`vercel.json`](vercel.json) sets them.
+3. **Deploy.** You get `https://<project>.vercel.app`.
+
+After that it's automatic: every push to `master` → production, every other branch → a
+preview URL. `vercel.json` here overrides the repo-root one (which turns Git deploys off
+for the rest of the monorepo), and its `ignoreCommand` skips the build unless something
+under `pocs/gram/` changed, so other POCs' commits never redeploy Gram.
+
+It also serves the same Content-Security-Policy as an HTTP header, plus `Referrer-Policy`,
+`Permissions-Policy` (camera only, for barcodes) and HSTS, and keeps `sw.js` uncached so
+updates reach installed copies.
+
+Check a live deployment with the full browser suite:
+
+```sh
+GRAM_URL=https://<project>.vercel.app npm run e2e
+```
+
+On a phone, open the URL and choose **Add to Home Screen** to install it.
 
 ## Typing guide
 

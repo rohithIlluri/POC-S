@@ -10,12 +10,22 @@ const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 
 let server, browser, base;
+// GRAM_URL=https://your-app.vercel.app npm run e2e  → runs the same suite against a live deployment.
 before(async () => {
-  server = await start(0);
-  base = `http://localhost:${server.address().port}/`;
+  if (process.env.GRAM_URL) base = process.env.GRAM_URL.replace(/\/?$/, '/');
+  else { server = await start(0); base = `http://localhost:${server.address().port}/`; }
   browser = await chromium.launch();
 });
 after(async () => { await browser?.close(); server?.close(); });
+
+test('security headers are served', { skip: !process.env.GRAM_URL }, async () => {
+  const res = await fetch(base);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-security-policy') || '', /connect-src 'self' https:\/\/world\.openfoodfacts\.org/);
+  assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+  const sw = await fetch(base + 'sw.js');
+  assert.equal(sw.status, 200);
+});
 
 /** Fresh, isolated browser profile. Records errors and every off-origin request. */
 async function open({ clock, viewport = { width: 390, height: 844 }, scheme = 'light' } = {}) {
