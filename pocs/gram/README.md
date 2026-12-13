@@ -43,6 +43,23 @@ follows you into the next day if left open past midnight.
   type the digits instead.
 - Works offline and installs to the home screen (PWA).
 
+## Chrome
+
+- **Install:** an *Install* button appears in the header when Chrome offers it (replacing
+  Chrome's mini-infobar). The manifest has an `id`, a maskable icon, phone + desktop
+  screenshots (Chrome's richer install dialog), a **Log food** app shortcut
+  (long-press the icon), and `launch_handler` so relaunching focuses the open window.
+- **Your data is protected from eviction:** after the first log Gram asks for persistent
+  storage, so Chrome won't clear it to free disk space (granted silently to installed or
+  engaged sites). Settings shows the current status.
+- **Android:** the keyboard resizes the page instead of covering the input
+  (`interactive-widget=resizes-content`); barcode formats are checked with
+  `BarcodeDetector.getSupportedFormats()` before scanning.
+- **Desktop:** two-column layout from 960 px, `/` jumps to the input, the tab / app window
+  title shows kcal left.
+- **Speed:** every module is `modulepreload`ed, so Chrome fetches them in parallel.
+  Lighthouse on the live site: 100 / 100 / 100 / 100 (mobile).
+
 ## Use it
 
 ```sh

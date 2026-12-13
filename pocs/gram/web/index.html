@@ -2,7 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!-- interactive-widget: on Android Chrome the on-screen keyboard resizes the page instead of covering the input. -->
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
 <!-- The privacy promise, enforced by the browser: scripts, styles and data
      may only come from this app. The single outbound exception is the
      optional, off-by-default barcode lookup. -->
@@ -10,7 +12,9 @@
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#fafaf9" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0c0c0d" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="application-name" content="Gram">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="description" content="Private, precise calorie tracking. No account. Everything stays on your device.">
 <link rel="manifest" href="manifest.webmanifest">
@@ -19,6 +23,13 @@
 <link rel="stylesheet" href="app.css">
 <title>Gram</title>
 <script type="module" src="app.js"></script>
+<!-- Fetch every module in parallel instead of discovering imports one hop at a time. -->
+<link rel="modulepreload" href="lib/foods.js">
+<link rel="modulepreload" href="lib/parse.js">
+<link rel="modulepreload" href="lib/nutrition.js">
+<link rel="modulepreload" href="lib/targets.js">
+<link rel="modulepreload" href="lib/store.js">
+<link rel="modulepreload" href="lib/lookup.js">
 </head>
 <body>
 <main id="app" aria-live="polite"></main>

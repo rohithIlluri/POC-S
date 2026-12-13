@@ -58,7 +58,10 @@ function shell() {
         <h1 id="dayTitle"></h1>
         <button class="icon" data-act="next" aria-label="Next day">${ICON.next}</button>
       </div>
-      <button class="icon" data-act="settings" aria-label="Settings">${ICON.gear}</button>
+      <div class="tr">
+        <button class="install" data-act="install" hidden>Install</button>
+        <button class="icon" data-act="settings" aria-label="Settings">${ICON.gear}</button>
+      </div>
     </header>
     <section class="hero" id="hero"></section>
     <section class="macros" id="macros"></section>
@@ -150,11 +153,14 @@ function renderSummary() {
   if (t) {
     const left = t.kcal - eaten.kcal;
     const over = left < 0;
+    // Shown in the Chrome tab / installed-app window title.
+    document.title = viewDay === dayKey() ? `${fmt(Math.abs(left))} kcal ${over ? 'over' : 'left'} · Gram` : 'Gram';
     hero.innerHTML = `
       <div class="big num ${over ? 'over' : ''}">${fmt(Math.abs(left))}</div>
       <div class="big-label">${over ? 'kcal over' : 'kcal left'} · <span class="num">${fmt(eaten.kcal)}</span> of <span class="num">${fmt(t.kcal)}</span></div>
       <div class="bar ${over ? 'over' : ''}"><i data-w="${Math.min(100, (eaten.kcal / t.kcal) * 100).toFixed(1)}"></i></div>`;
   } else {
+    document.title = viewDay === dayKey() && eaten.kcal ? `${fmt(eaten.kcal)} kcal · Gram` : 'Gram';
     hero.innerHTML = `
       <div class="big num">${fmt(eaten.kcal)}</div>
       <div class="big-label">kcal eaten</div>
@@ -321,6 +327,7 @@ function logDraft() {
     ...nutrientsFor(it.food, it.grams), meal,
   }));
   addEntries(added);
+  protectStorage();
   draft.text = ''; draft.overrides = {};
   const q = $('#q'); q.value = ''; autosize(q);
   render();
@@ -378,6 +385,7 @@ function onClick(e) {
     if (food) openFoodForm({ food, onSaved: () => openSettings() });
   }
   else if (act === 'settings') openSettings();
+  else if (act === 'install') promptInstall();
   else if (act === 'scan') openScan();
   else if (act === 'newfood') openFoodForm({ name: b.dataset.name });
   else if (act === 'del') {
@@ -442,6 +450,7 @@ function openSettings() {
 
     <h4>Your data</h4>
     <p class="note">Everything is stored in this browser on this device. Nothing is uploaded. Export a copy to move it or keep a backup.</p>
+    <p class="note" id="persistNote"></p>
     <div class="btns">
       <button type="button" class="btn ghost" data-sact="export">Export</button>
       <button type="button" class="btn ghost" data-sact="import">Import</button>
@@ -537,6 +546,7 @@ function openSettings() {
     } catch { alert('That file is not a Gram export.'); }
   });
   bodyRow(); update(); renderCustom();
+  storageStatus().then((msg) => { const el = $('#persistNote'); if (el) el.textContent = msg; });
   if (!dlg.open) dlg.showModal();
 }
 
@@ -611,7 +621,7 @@ function stopCamera() {
 
 async function openScan() {
   const dlg = $('#scan');
-  const canDetect = 'BarcodeDetector' in window && navigator.mediaDevices?.getUserMedia;
+  const canDetect = 'BarcodeDetector' in window && !!navigator.mediaDevices?.getUserMedia;
   dlg.innerHTML = `<form class="sheet">
     <header><h3>Scan a barcode</h3><button type="button" class="icon" data-close aria-label="Close">${ICON.x}</button></header>
     ${canDetect ? '<video id="cam" playsinline muted></video><p class="note">Point the camera at the barcode. Video is processed on this device and never recorded.</p>' : '<p class="note">This browser can’t read barcodes from the camera. Type the digits instead.</p>'}
@@ -632,7 +642,11 @@ async function openScan() {
     const video = $('#cam');
     video.srcObject = stream;
     await video.play();
-    const detector = new window.BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e'] });
+    const wanted = ['ean_13', 'ean_8', 'upc_a', 'upc_e'];
+    const supported = window.BarcodeDetector.getSupportedFormats ? await window.BarcodeDetector.getSupportedFormats() : wanted;
+    const formats = wanted.filter((f) => supported.includes(f));
+    if (!formats.length) throw new Error('No retail barcode formats on this device');
+    const detector = new window.BarcodeDetector({ formats });
     scanning = true;
     const tick = async () => {
       if (!scanning || !dlg.open) return;
@@ -644,7 +658,9 @@ async function openScan() {
     };
     tick();
   } catch {
-    $('#scanMsg').textContent = 'Camera unavailable — type the digits instead.';
+    stopCamera();
+    $('#cam')?.remove();
+    $('#scanMsg').textContent = 'Camera scanning isn’t available here — type the digits instead.';
   }
 }
 
@@ -691,9 +707,73 @@ function useScanned(food) {
   q.focus();
 }
 
+// ── Chrome / installable-app integration ─────────────────────────────
+let installEvent = null;
+const standalone = () => matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: minimal-ui)').matches;
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  // Chrome would show its own mini-infobar; offer a quiet button instead.
+  e.preventDefault();
+  installEvent = e;
+  const b = $('[data-act="install"]');
+  if (b && !standalone()) b.hidden = false;
+});
+window.addEventListener('appinstalled', () => {
+  installEvent = null;
+  const b = $('[data-act="install"]'); if (b) b.hidden = true;
+  protectStorage();
+  toast('Installed — Gram now opens like an app and works offline');
+});
+
+async function promptInstall() {
+  if (!installEvent) return;
+  const ev = installEvent;
+  installEvent = null;
+  $('[data-act="install"]').hidden = true;
+  await ev.prompt(); // if dismissed, Chrome fires beforeinstallprompt again later
+}
+
+/** Ask the browser not to evict our storage under disk pressure (Chrome grants this silently to engaged/installed sites). */
+async function protectStorage() {
+  try {
+    if (navigator.storage?.persist && !(await navigator.storage.persisted())) await navigator.storage.persist();
+  } catch { /* unsupported */ }
+}
+
+async function storageStatus() {
+  try {
+    if (!navigator.storage?.persisted) return '';
+    if (await navigator.storage.persisted()) return 'Storage is protected: the browser won’t clear it to free space.';
+    return 'The browser may clear site data if the device runs low on space. Installing Gram (or exporting backups) protects it.';
+  } catch { return ''; }
+}
+
+function focusComposer() { const q = $('#q'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
+
+// "/" jumps to the food input (desktop Chrome); Esc leaves it.
+document.addEventListener('keydown', (e) => {
+  if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+  const tag = (e.target.tagName || '').toLowerCase();
+  const typing = ['input', 'textarea', 'select'].includes(tag) || e.target.isContentEditable;
+  if (e.key === '/' && !typing && !document.querySelector('dialog[open]')) { e.preventDefault(); focusComposer(); }
+  else if (e.key === 'Escape' && e.target.id === 'q') e.target.blur();
+});
+
+// App shortcut "Log food" (manifest) and re-launches into the open window.
+// (A query, not "#log": that fragment would scroll to the #log section and steal focus.)
+function handleLaunch(url) {
+  if (new URL(url, location.href).searchParams.get('action') !== 'log') return;
+  goDay(dayKey());
+  focusComposer();
+  history.replaceState(null, '', location.pathname); // keep reloads/bookmarks clean
+}
+if ('launchQueue' in window) window.launchQueue.setConsumer((params) => { if (params.targetURL) handleLaunch(params.targetURL); });
+
 // ── boot ─────────────────────────────────────────────────────────────
 shell();
 render();
+handleLaunch(location.href);
+if (standalone()) protectStorage();
 // Re-render when the date rolls over or the tab returns.
 function checkRollover() {
   if (followToday && viewDay !== dayKey()) { viewDay = dayKey(); draft.meal = null; }

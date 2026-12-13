@@ -2,9 +2,9 @@
 // time you open the app online), falling back to the cached copy offline.
 // Requests to other origins (only the optional barcode lookup) are left alone
 // and never cached.
-const VERSION = 'gram-v2';
+const VERSION = 'gram-v3';
 const SHELL = [
-  './', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png',
+  './', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png',
   'lib/foods.js', 'lib/parse.js', 'lib/nutrition.js', 'lib/targets.js', 'lib/store.js', 'lib/lookup.js',
 ];
 
