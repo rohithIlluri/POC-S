@@ -47,10 +47,15 @@ function idb(mode, fn) {
 }
 const load = (key) => idb('readonly', (s) => s.get(key));
 const store = (key, value) => idb('readwrite', (s) => s.put(value, key));
-const wipe = () => new Promise((resolve) => {
-  const req = indexedDB.deleteDatabase(DB);
-  req.onsuccess = req.onerror = req.onblocked = () => resolve();
-});
+// wipe empties the store first, so the data is gone even if the browser holds
+// the database open, then removes the database too.
+const wipe = async () => {
+  await idb('readwrite', (s) => s.clear()).catch(() => {});
+  await new Promise((resolve) => {
+    const req = indexedDB.deleteDatabase(DB);
+    req.onsuccess = req.onerror = req.onblocked = () => resolve();
+  });
+};
 
 // ---- state ----
 
@@ -71,7 +76,7 @@ const S = {
 
 let saveTimer = null;
 function save() {
-  if (S.elsewhere) return;
+  if (S.elsewhere || S.wiping) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(saveNow, 150);
 }
@@ -80,7 +85,7 @@ function save() {
 // resending.
 function saveNow() {
   clearTimeout(saveTimer);
-  if (S.elsewhere) return Promise.resolve();
+  if (S.elsewhere || S.wiping) return Promise.resolve();
   return store('data', { peers: S.peers, blocks: S.blocks, game: S.game }).catch(() => {});
 }
 function changed() { save(); render(); }
@@ -492,8 +497,18 @@ function leave(p) {
   changed();
 }
 
+// In-app confirmation. The browser's own confirm() is silently blocked in
+// some in-app browsers, which made buttons look dead.
+function ask(title, body, label, onYes) {
+  S.ask = { title, body, label, onYes };
+  render();
+}
+
 function report(p) {
-  if (!confirm(`Report ${p.name}? They’ll be blocked on this phone, and if a few people report them they’re off the radar for a day.`)) return;
+  ask(`Report ${p.name}?`, 'They’ll be blocked on this phone. If a few people report them, they’re off the radar for a day.', 'Report and block', () => doReport(p));
+}
+
+function doReport(p) {
   api('POST', '/v1/report', { about: p.device }).catch(() => {});
   if (!S.blocks.includes(p.device)) S.blocks.push(p.device);
   S.radar.people = S.radar.people.filter((x) => x.device !== p.device);
@@ -631,6 +646,7 @@ function render() {
   root.replaceChildren(...screen.filter(Boolean));
   root.classList.toggle('enter', entering);
   if (S.moment) root.append(momentCard());
+  if (S.ask) root.append(askSheet());
   if (S.toast) root.append(h('div', { class: 'toast', role: 'status' }, S.toast));
 
   const waiting = Object.values(S.peers).reduce((n, p) => n + (p.unread || 0) + (p.state === 'incoming' ? 1 : 0), 0);
@@ -916,6 +932,17 @@ function momentCard() {
     h('p', { class: 'moment-tap' }, 'Tap to continue'));
 }
 
+function askSheet() {
+  const a = S.ask;
+  const close = () => { S.ask = null; render(); };
+  return h('div', { class: 'sheet-back', onclick: (e) => { if (e.target === e.currentTarget) close(); } },
+    h('div', { class: 'sheet', role: 'alertdialog', 'aria-label': a.title },
+      h('p', { class: 'sheet-title' }, a.title),
+      h('p', { class: 'sheet-body' }, a.body),
+      h('button', { class: 'go danger-fill', onclick: () => { S.ask = null; render(); a.onYes(); } }, a.label),
+      h('button', { class: 'go ghost', onclick: close }, 'Cancel')));
+}
+
 function playScreen() {
   const g = S.game;
   if (!g) return [];
@@ -990,13 +1017,17 @@ function download() {
   a.remove();
 }
 
-async function deleteEverything() {
-  if (!confirm('Delete everything on this phone? Your People, chats and keys go away for good.')) return;
-  if (S.radar.on) {
-    stopRadar();
-    await new Promise((r) => setTimeout(r, 300));
-  }
+function deleteEverything() {
+  ask('Delete everything?', 'Your People, chats, game and keys go away from this phone for good. We have nothing to restore them from.', 'Delete everything', doDelete);
+}
+
+async function doDelete() {
+  S.wiping = true; // nothing may save again
   clearTimeout(saveTimer);
+  if (S.radar.on) {
+    try { await api('DELETE', '/v1/radar'); } catch { /* it expires on its own */ }
+  }
+  clearInterval(S.radar.timer);
   localStorage.clear();
   await wipe();
   location.reload();
@@ -1086,7 +1117,8 @@ async function start() {
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !S.elsewhere) inboxTick(); });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  if (S.moment) S.moment = null;
+  if (S.ask) S.ask = null;
+  else if (S.moment) S.moment = null;
   else if (S.chat) S.chat = null;
   else if (S.you) S.you = false;
   else return;

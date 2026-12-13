@@ -44,7 +44,7 @@ async function phone(name, lat, lon, opts = {}) {
     p.headers.push(r.headers());
     try { everyBody.push(await r.text()); } catch { /* page closed */ }
   });
-  page.on('dialog', (d) => d.accept());
+  page.on('dialog', (d) => { p.errors.push('native popup (blocked in some in-app browsers): ' + d.message()); d.dismiss(); });
   phones.push(p);
   await page.goto(base);
   if (!opts.skipOnboard) await onboard(p);
@@ -444,6 +444,7 @@ async function scenario(name, fn) {
       await incomingPill(r).click();
       await r.page.waitForSelector('.chat-head');
       await menu(r, 'Report and block');
+      await r.page.click('.sheet button.danger-fill');
       await r.page.waitForSelector('.tabs');
       await r.page.waitForSelector('.toast:has-text("Reported and blocked")');
       await zed.page.waitForSelector('.sys:has-text("left")', { timeout: 15000 });
@@ -530,6 +531,10 @@ async function scenario(name, fn) {
     check('export is a JSON file with the chat in it', json.people?.[0]?.messages?.some((m) => m.text === 'keep-this-line'), JSON.stringify(json).slice(0, 200));
     check('export holds no private keys', !/"d":|PRIVATE|sign"|"box"/.test(JSON.stringify(json)));
     await ada.page.click('text=Delete everything');
+    await ada.page.click('.sheet >> text=Cancel');
+    check('Cancel keeps everything', (await idb(ada.page, 'me')).device === oldDev && !!(await idb(ada.page, 'data')));
+    await ada.page.click('text=Delete everything');
+    await ada.page.click('.sheet button.danger-fill');
     await ada.page.waitForSelector('#name', { timeout: 15000 });
     check('Delete everything returns to the sign-up screen', true);
     check('the phone’s storage is empty', (await ada.page.evaluate(() => localStorage.length)) === 0 && (await idb(ada.page, 'me')).name === undefined && (await idb(ada.page, 'data')) === undefined);
@@ -598,6 +603,7 @@ async function scenario(name, fn) {
     await on(pat); await on(quin);
     await startChat(quin, pat);
     await menu(pat, 'Report and block');
+    await pat.page.click('.sheet button.danger-fill');
     await pat.page.waitForSelector('.tabs');
     await quin.page.waitForSelector('.sys:has-text("left")', { timeout: 15000 });
     await home(quin);
