@@ -4,6 +4,7 @@ import { nutrientsFor, total } from './lib/nutrition.js';
 import { ACTIVITY, GOALS, computeTargets, splitMacros } from './lib/targets.js';
 import { load, save, sanitize, dayKey, shiftDay, mealFor, emptyState, setWeight, LB, IN } from './lib/store.js';
 import { lookupBarcode, isBarcode } from './lib/lookup.js';
+import { candidates, photoLine } from './lib/vision-core.js';
 
 // ── state ────────────────────────────────────────────────────────────
 let state = load();
@@ -46,6 +47,7 @@ const ICON = {
   next: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg>',
   gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
   scan: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M8 9v6M11 9v6M14 9v6M17 9v6"/></svg>',
+  photo: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8a2 2 0 0 1 2-2h1.5l1.2-1.8A1 1 0 0 1 9.5 4h5a1 1 0 0 1 .8.4L16.5 6H18a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><circle cx="12" cy="12.5" r="3.5"/></svg>',
   x: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
 };
 
@@ -73,7 +75,9 @@ function shell() {
       <ul class="preview" id="preview"></ul>
       <div class="actions">
         <select id="meal" aria-label="Meal">${MEALS.map((m) => `<option value="${m}">${cap(m)}</option>`).join('')}</select>
+        <button type="button" class="icon" data-act="photo" aria-label="Recognise food from a photo" title="Photo of your food">${ICON.photo}</button>
         <button type="button" class="icon" data-act="scan" aria-label="Scan a barcode">${ICON.scan}</button>
+        <input type="file" id="photoFile" accept="image/*" hidden>
         <span class="sum num" id="sum"></span>
         <button class="btn" id="logBtn" disabled>Log</button>
       </div>
@@ -90,6 +94,20 @@ function shell() {
   });
   $('#compose').addEventListener('submit', (e) => { e.preventDefault(); logDraft(); });
   $('#meal').addEventListener('change', (e) => { draft.meal = e.target.value; });
+  $('#photoFile').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) openPhoto(f); });
+  // Paste or drop a photo onto the composer, too.
+  q.addEventListener('paste', (e) => {
+    const f = [...(e.clipboardData?.files || [])].find((x) => x.type.startsWith('image/'));
+    if (f) { e.preventDefault(); openPhoto(f); }
+  });
+  const compose = $('#compose');
+  compose.addEventListener('dragover', (e) => { if ([...e.dataTransfer.items].some((i) => i.type.startsWith('image/'))) { e.preventDefault(); compose.classList.add('drop'); } });
+  compose.addEventListener('dragleave', () => compose.classList.remove('drop'));
+  compose.addEventListener('drop', (e) => {
+    compose.classList.remove('drop');
+    const f = [...e.dataTransfer.files].find((x) => x.type.startsWith('image/'));
+    if (f) { e.preventDefault(); openPhoto(f); }
+  });
   $('#preview').addEventListener('input', (e) => {
     const inp = e.target.closest('input[data-raw]');
     if (!inp) return;
@@ -259,7 +277,7 @@ function renderChips() {
 function renderLog() {
   const entries = dayEntries();
   if (!entries.length) {
-    $('#log').innerHTML = `<p class="empty">Nothing logged ${viewDay === dayKey() ? 'yet today' : 'this day'}.<br>Type what you ate above — every gram stays editable.</p>`;
+    $('#log').innerHTML = `<p class="empty">Nothing logged ${viewDay === dayKey() ? 'yet today' : 'this day'}.<br>Type what you ate, or snap a photo — every gram stays editable.</p>`;
     return;
   }
   $('#log').innerHTML = MEALS.map((meal) => {
@@ -387,6 +405,7 @@ function onClick(e) {
   else if (act === 'settings') openSettings();
   else if (act === 'install') promptInstall();
   else if (act === 'scan') openScan();
+  else if (act === 'photo') $('#photoFile').click();
   else if (act === 'newfood') openFoodForm({ name: b.dataset.name });
   else if (act === 'del') {
     const entry = dayEntries().find((x) => x.id === b.dataset.id);
@@ -447,6 +466,10 @@ function openSettings() {
     <h4>Barcode lookups</h4>
     <label class="check"><input type="checkbox" name="lookups" ${state.settings.lookups ? 'checked' : ''}>
       <span>Look up scanned barcodes on Open Food Facts without asking. Only the barcode number is sent; the result is saved here and works offline afterwards. Off: Gram asks every time.</span></label>
+
+    <h4>Photo recognition</h4>
+    <p class="note" id="modelNote">Checking…</p>
+    <div class="btns" id="modelBtns"></div>
 
     <h4>Your data</h4>
     <p class="note">Everything is stored in this browser on this device. Nothing is uploaded. Export a copy to move it or keep a backup.</p>
@@ -547,7 +570,23 @@ function openSettings() {
   });
   bodyRow(); update(); renderCustom();
   storageStatus().then((msg) => { const el = $('#persistNote'); if (el) el.textContent = msg; });
+  modelSettings();
   if (!dlg.open) dlg.showModal();
+}
+
+async function modelSettings() {
+  const note = $('#modelNote'), btns = $('#modelBtns');
+  if (!note) return;
+  try {
+    const v = await vision();
+    const [status, size] = await Promise.all([v.modelStatus(), v.modelSize().catch(() => 0)]);
+    if (!note.isConnected) return;
+    if (status === 'unsupported') { note.textContent = 'Not available in this browser.'; return; }
+    if (status === 'none') { note.textContent = `Photos are recognised on this device. The food model${size ? ` (${mb(size)})` : ''} downloads the first time you use a photo.`; btns.innerHTML = ''; return; }
+    note.textContent = `Food model downloaded${size ? ` (${mb(size)})` : ''} — photos are recognised offline, on this device.`;
+    btns.innerHTML = '<button type="button" class="btn ghost" id="rmModel">Remove model</button>';
+    $('#rmModel').addEventListener('click', async () => { await v.removeModel(); toast('Food model removed'); modelSettings(); });
+  } catch { note.textContent = 'Not available right now.'; }
 }
 
 function exportData() {
@@ -699,12 +738,101 @@ function offerManual(code) {
 
 function useScanned(food) {
   $('#scan').close();
-  const line = `1 serving ${food.name}`;
+  appendLines([`1 serving ${food.name}`]);
+}
+
+function appendLines(lines) {
   const q = $('#q');
-  draft.text = draft.text.trim() ? `${draft.text.trim()}, ${line}` : line;
+  const add = lines.join(', ');
+  draft.text = draft.text.trim() ? `${draft.text.trim()}, ${add}` : add;
   q.value = draft.text; autosize(q);
   renderPreview();
   q.focus();
+}
+
+// ── photo → food (on this device only) ───────────────────────────────
+// The picture is decoded in memory, shrunk to 224×224 for the model and
+// dropped. It is never saved and never leaves the device.
+const vision = () => import('./lib/vision.js');
+const mb = (b) => `${Math.round(b / 1e6)} MB`;
+
+async function openPhoto(file) {
+  const dlg = $('#photo');
+  const url = URL.createObjectURL(file);
+  dlg.innerHTML = `<form class="sheet">
+    <header><h3>Photo</h3><button type="button" class="icon" data-close aria-label="Close">${ICON.x}</button></header>
+    <img class="shot" id="shot" alt="Your photo" src="${url}">
+    <div id="photoBody" aria-live="polite"><p class="note">Looking…</p></div>
+    <p class="note fine">Recognised on this device. The photo isn’t saved or uploaded.</p>
+  </form>`;
+  dlg.addEventListener('close', () => { URL.revokeObjectURL(url); dlg.innerHTML = ''; }, { once: true });
+  if (!dlg.open) dlg.showModal();
+  const body = $('#photoBody');
+  const alive = () => dlg.open && body.isConnected;
+  let v;
+  try { v = await vision(); } catch { body.innerHTML = '<p class="note">Photo recognition couldn’t load. Type what you ate instead.</p>'; return; }
+
+  if (await v.nanoReady()) {
+    body.innerHTML = '<p class="note">Looking with Chrome’s on-device AI…</p>';
+    try {
+      const lines = await v.nanoDescribe(file);
+      if (!alive()) return;
+      if (lines.length) return showLines(body, lines.map((l) => ({ line: l })), 'Chrome on-device AI');
+    } catch { /* fall back to Gram's own model */ }
+  }
+
+  const status = await v.modelStatus();
+  if (!alive()) return;
+  if (status === 'unsupported') { body.innerHTML = '<p class="note">This browser can’t run photo recognition. Type what you ate instead.</p>'; return; }
+  if (status === 'none') {
+    const size = await v.modelSize().catch(() => 0);
+    body.innerHTML = `<p class="note">Photo recognition runs entirely on this device. It needs a one-time download of Gram’s food model${size ? ` (${mb(size)})` : ''} from this site — after that it works offline. You can remove it in Settings.</p>
+      <div class="btns"><button type="button" class="btn" id="getModel">Download &amp; recognise</button></div>`;
+    $('#getModel').addEventListener('click', async () => {
+      body.innerHTML = '<p class="note">Downloading… <span class="num" id="dlPct">0%</span></p><progress id="dlBar" max="1" value="0"></progress>';
+      try {
+        await v.downloadModel((f) => { const b = $('#dlBar'), pc = $('#dlPct'); if (b) b.value = f; if (pc) pc.textContent = `${Math.round(f * 100)}%`; });
+      } catch (e) {
+        if (alive()) body.innerHTML = `<p class="note">Download failed (${esc(e.message)}). Check your connection and try again.</p>`;
+        return;
+      }
+      if (alive()) runModel(v, file, body, alive);
+    });
+    return;
+  }
+  runModel(v, file, body, alive);
+}
+
+async function runModel(v, file, body, alive) {
+  body.innerHTML = '<p class="note">Recognising…</p>';
+  let result;
+  try {
+    result = candidates(await v.recognise(file), findFood);
+  } catch {
+    if (alive()) body.innerHTML = '<p class="note">Couldn’t read that image. Try another photo, or type what you ate.</p>';
+    return;
+  }
+  if (!alive()) return;
+  if (!result.isFood) { body.innerHTML = '<p class="note">No food spotted. Try a closer photo of the plate, or type what you ate.</p>'; return; }
+  showLines(body, result.items.map(({ food, p }) => ({ line: photoLine(food), p })), 'Gram’s on-device model');
+}
+
+function showLines(body, rows, engine) {
+  const items = rows.map((r) => ({ ...r, parsed: parseMeal(r.line, index)[0] }));
+  body.innerHTML = `<p class="note">${rows.length > 1 && rows[0].p != null ? 'Best guesses — tick what’s on the plate.' : 'Found — untick anything that’s wrong.'}</p>
+    <ul class="list picks">${items.map((it, i) => `<li><label class="check">
+      <input type="checkbox" data-pick="${i}" ${i === 0 || it.p == null ? 'checked' : ''}>
+      <span><b>${esc(it.parsed?.food?.name || it.line)}</b>
+      <small class="num">${it.parsed?.food ? `${esc(it.parsed.label || `${g1(it.parsed.grams)} g`)} · ~${fmt(it.parsed.kcal)} kcal` : 'not in the food list — you can add it'}${it.p != null ? ` · ${Math.round(it.p * 100)}% match` : ''}</small></span>
+    </label></li>`).join('')}</ul>
+    <p class="note">Portions are estimates — a photo can’t weigh food. Adjust the grams before logging.</p>
+    <div class="btns"><button type="button" class="btn" id="usePhoto">Add to meal</button></div>
+    <p class="note fine">${esc(engine)}</p>`;
+  $('#usePhoto').addEventListener('click', () => {
+    const lines = items.filter((_, i) => body.querySelector(`[data-pick="${i}"]`).checked).map((it) => it.line);
+    $('#photo').close();
+    if (lines.length) appendLines(lines);
+  });
 }
 
 // ── Chrome / installable-app integration ─────────────────────────────

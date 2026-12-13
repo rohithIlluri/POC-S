@@ -34,6 +34,7 @@ test('service worker precaches files that exist, and index.html preloads every m
   const shell = JSON.parse(sw.match(/const SHELL = (\[[\s\S]*?\]);/)[1].replace(/'/g, '"').replace(/,\s*\]/, ']'));
   for (const f of shell) if (f !== './') assert.ok(existsSync(web(f)), `precached ${f} exists`);
   const html = readFileSync(web('index.html'), 'utf8');
-  for (const f of readdirSync(web('lib'))) assert.ok(html.includes(`<link rel="modulepreload" href="lib/${f}">`), `modulepreload lib/${f}`);
+  const lazy = ['vision.js', 'vision-worker.js']; // loaded on first photo only
+  for (const f of readdirSync(web('lib')).filter((x) => !lazy.includes(x))) assert.ok(html.includes(`<link rel="modulepreload" href="lib/${f}">`), `modulepreload lib/${f}`);
   assert.match(html, /interactive-widget=resizes-content/);
 });
