@@ -10,7 +10,8 @@ export function emptyState() {
     override: null,       // manual kcal target, or null
     days: {},             // 'YYYY-MM-DD' → [entry]
     custom: [],           // user foods, same shape as built-ins (+ barcode)
-    settings: { lookups: false },
+    weights: [],          // [{d: 'YYYY-MM-DD', kg}] sorted by date, one per day
+    settings: { lookups: false, units: 'metric' },
   };
 }
 
@@ -74,6 +75,12 @@ export function sanitize(raw) {
   }
   s.custom = (Array.isArray(raw.custom) ? raw.custom : []).map(cleanFood).filter(Boolean);
   s.settings.lookups = !!(raw.settings && raw.settings.lookups);
+  s.settings.units = raw.settings && raw.settings.units === 'imperial' ? 'imperial' : 'metric';
+  const byDay = new Map();
+  for (const w of Array.isArray(raw.weights) ? raw.weights : []) {
+    if (w && /^\d{4}-\d{2}-\d{2}$/.test(w.d) && num(w.kg) && w.kg >= 20 && w.kg <= 400) byDay.set(w.d, Math.round(w.kg * 100) / 100);
+  }
+  s.weights = [...byDay].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([d, kg]) => ({ d, kg }));
   return s;
 }
 
@@ -84,6 +91,20 @@ export function load(storage = globalThis.localStorage) {
 export function save(state, storage = globalThis.localStorage) {
   storage.setItem(KEY, JSON.stringify(state));
 }
+
+/** Insert or replace the weight for a day; keeps the list sorted. */
+export function setWeight(state, d, kg) {
+  const list = state.weights.filter((w) => w.d !== d);
+  if (kg > 0) list.push({ d, kg: Math.round(kg * 100) / 100 });
+  list.sort((a, b) => (a.d < b.d ? -1 : 1));
+  state.weights = list;
+  const latest = list[list.length - 1];
+  if (latest) state.profile.kg = latest.kg;
+  return state;
+}
+
+export const LB = 0.45359237;
+export const IN = 2.54;
 
 export function mealFor(date = new Date()) {
   const h = date.getHours() + date.getMinutes() / 60;

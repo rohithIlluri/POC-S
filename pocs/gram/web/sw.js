@@ -1,6 +1,8 @@
-// Offline app shell. Cache-first for our own files; everything else (the
-// optional barcode lookup) goes straight to the network and is never cached.
-const VERSION = 'gram-v1';
+// Offline support. Our own files: network first (so updates arrive the next
+// time you open the app online), falling back to the cached copy offline.
+// Requests to other origins (only the optional barcode lookup) are left alone
+// and never cached.
+const VERSION = 'gram-v2';
 const SHELL = [
   './', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png',
   'lib/foods.js', 'lib/parse.js', 'lib/nutrition.js', 'lib/targets.js', 'lib/store.js', 'lib/lookup.js',
@@ -17,12 +19,18 @@ self.addEventListener('activate', (e) => {
 });
 
 self.addEventListener('fetch', (e) => {
-  const url = new URL(e.request.url);
-  if (e.request.method !== 'GET' || url.origin !== self.location.origin) return;
-  e.respondWith(
-    caches.match(e.request, { ignoreSearch: true }).then((hit) => hit || fetch(e.request).then((res) => {
-      if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(e.request, copy)); }
+  const req = e.request;
+  const url = new URL(req.url);
+  if (req.method !== 'GET' || url.origin !== self.location.origin) return;
+  e.respondWith((async () => {
+    const cache = await caches.open(VERSION);
+    try {
+      const res = await fetch(req, { cache: 'no-cache' });
+      if (res.ok) cache.put(req, res.clone());
       return res;
-    }).catch(() => caches.match('index.html'))),
-  );
+    } catch {
+      return (await cache.match(req, { ignoreSearch: true }))
+        || (req.mode === 'navigate' ? cache.match('index.html') : Response.error());
+    }
+  })());
 });

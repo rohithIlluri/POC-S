@@ -27,3 +27,15 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
       - run: npm test
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+      # The app has no dependencies; the browser driver is installed only for this job.
+      - run: npm install --no-save playwright
+      - run: npx playwright install --with-deps chromium
+      - run: npm run e2e

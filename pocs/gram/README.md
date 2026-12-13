@@ -17,8 +17,17 @@ No account, no server, no analytics: your log lives in your browser and nowhere 
   with an *Add food* button — never silently guessed.
 - **History is frozen.** Logged entries store their numbers, so editing a food later
   doesn't rewrite past days.
+- **Honest matching.** A partial match (`tuna sandwich → Tuna`) is labelled *closest match*
+  with a one‑tap *Add* for the real thing; typos get *Did you mean…* suggestions.
 - **Targets:** Mifflin–St Jeor × activity, with a goal offset (−550 kcal/day ≈ 0.5 kg/week),
-  or type your own number.
+  or type your own number. kg/cm or lb/ft‑in.
+
+## Everything else
+
+Day‑by‑day log with a week strip · log to past days · edit grams or move an item between
+meals after logging · delete with undo · one‑tap re‑log of recent foods · weight log with a
+90‑day trend line (latest weight feeds your targets) · edit or delete your own foods ·
+follows you into the next day if left open past midnight.
 
 ## Why it's private
 
@@ -38,7 +47,8 @@ No account, no server, no analytics: your log lives in your browser and nowhere 
 
 ```sh
 npm start          # http://localhost:8080
-npm test           # parser, food data, targets, storage, barcode mapping
+npm test           # unit: parser, food data, targets, storage, barcode mapping
+npm run e2e        # end-to-end in headless Chromium (needs `playwright`)
 ```
 
 No dependencies and no build step — `web/` is the whole app. Deploy that folder to any
@@ -65,7 +75,10 @@ web/
   lib/nutrition.js, targets.js  math
   lib/store.js                  local storage, import sanitising
   lib/lookup.js                 optional Open Food Facts lookup
-tests/                          node:test suites + a tiny static server
+tests/                          node:test unit suites + a tiny static server
+tests/e2e/                      browser tests: logging, editing, days & midnight, weight,
+                                barcode consent, export/import, hostile import, offline,
+                                storage failure, CSP blocks outbound requests, layouts
 ```
 
 Not medical advice.

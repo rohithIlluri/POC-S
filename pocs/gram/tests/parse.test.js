@@ -106,3 +106,44 @@ test('matchFood prefers more specific entries', () => {
   assert.equal(matchFood(index, 'chicken thigh').food.id, 'chicken-thigh-cooked');
   assert.equal(matchFood(index, 'sweet potato').food.id, 'sweet-potato-baked');
 });
+
+// ── regressions found in review ──────────────────────────────────────
+import { suggest } from '../web/lib/parse.js';
+
+test('counts of a food whose default is a cup use the single-piece weight', () => {
+  assert.equal(one('10 strawberries').grams, 120);
+  assert.equal(one('20 grapes').grams, 100);
+});
+
+test('loose amounts: splash, drizzle', () => {
+  const items = parseMeal('a cup of coffee with a splash of milk', index);
+  assert.equal(items[1].food.id, 'milk-whole');
+  assert.ok(items[1].grams < 40);
+});
+
+test('"and a half" is a quantity, not a separator', () => {
+  const it = one('two and a half cups milk');
+  assert.equal(it.grams, 610);
+});
+
+test('descriptor-only overlap is not a match', () => {
+  assert.equal(one('mixed nuts').food.id, 'mixed-nuts');
+  assert.equal(one('chocolate milk').food.id, 'chocolate-milk');
+  assert.equal(one('apple juice').food.id, 'apple-juice');
+  assert.equal(one('grape soda').food?.id === 'orange-juice', false);
+});
+
+test('partial matches are flagged for review; descriptors are not', () => {
+  assert.equal(one('tuna sandwich').partial, true);
+  assert.equal(one('lentil soup').partial, true);
+  assert.equal(one('grilled salmon fillet').partial, false);
+  assert.equal(one('2 eggs').partial, false);
+});
+
+test('misses keep the typed text and offer typo-tolerant suggestions', () => {
+  assert.equal(one('big mac').name, 'big mac');
+  assert.equal(suggest(index, 'bananna')[0].id, 'banana');
+  assert.equal(suggest(index, 'brocoli')[0].id, 'broccoli');
+  assert.ok(suggest(index, 'chiken')[0].id.startsWith('chicken'));
+  assert.deepEqual(suggest(index, 'zzzz'), []);
+});

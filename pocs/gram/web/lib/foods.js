@@ -29,6 +29,7 @@ const ROWS = [
   ['Butter', 717, 0.9, 0.1, 81.1, { tbsp: 14.2, tsp: 4.7, pat: 5 }, ['salted butter', 'unsalted butter']],
   ['Heavy cream', 340, 2.8, 2.8, 36.1, { tbsp: 15, cup: 238 }, ['cream', 'whipping cream', 'double cream'], { density: 0.99 }],
   ['Sour cream', 198, 2.4, 4.6, 19.4, { tbsp: 12, cup: 230 }, []],
+  ['Chocolate milk', 83, 3.2, 10.3, 3.4, { cup: 250, glass: 250 }, ['choc milk'], { density: 1.04 }],
   ['Whey protein powder', 400, 80, 8, 6, { scoop: 30, tbsp: 8 }, ['protein powder', 'whey', 'protein scoop']],
 
   // ── Meat, fish, plant protein ──────────────────────────────────
@@ -58,7 +59,7 @@ const ROWS = [
   ['Rolled oats, dry', 379, 13.2, 67.7, 6.5, { cup: 81, tbsp: 5 }, ['oats', 'rolled oats', 'porridge oats', 'oat flakes']],
   ['Oatmeal, cooked', 71, 2.5, 12.0, 1.5, { cup: 234, bowl: 234 }, ['oatmeal', 'porridge']],
   ['White bread', 266, 7.6, 49.0, 3.3, { slice: 27, piece: 27 }, ['bread', 'toast', 'white toast', 'sandwich bread']],
-  ['Whole wheat bread', 252, 12.4, 42.7, 3.5, { slice: 32, piece: 32 }, ['wholemeal bread', 'brown bread', 'wheat bread', 'whole grain bread', 'wholewheat toast']],
+  ['Whole wheat bread', 252, 12.4, 42.7, 3.5, { slice: 32, piece: 32 }, ['wholemeal bread', 'brown bread', 'wheat bread', 'whole grain bread', 'whole wheat toast', 'brown toast']],
   ['Sourdough bread', 272, 10.8, 51.9, 2.4, { slice: 32, piece: 32 }, ['sourdough', 'sourdough toast', 'french bread', 'baguette']],
   ['Bagel, plain', 250, 10.0, 48.9, 1.5, { piece: 105, bagel: 105 }, ['bagel']],
   ['Croissant', 406, 8.2, 45.8, 21.0, { piece: 57, medium: 57 }, []],
@@ -128,6 +129,7 @@ const ROWS = [
   ['Peanuts', 567, 25.8, 16.1, 49.2, { piece: 0.6, oz: 28.35, cup: 146, handful: 28 }, ['peanut']],
   ['Walnuts', 654, 15.2, 13.7, 65.2, { piece: 4, oz: 28.35, cup: 117, handful: 28 }, ['walnut']],
   ['Cashews', 553, 18.2, 30.2, 43.9, { piece: 1.6, oz: 28.35, cup: 137, handful: 28 }, ['cashew']],
+  ['Mixed nuts', 607, 20.0, 21.0, 54.0, { oz: 28.35, handful: 28, cup: 137 }, ['nuts', 'trail nuts']],
   ['Chia seeds', 486, 16.5, 42.1, 30.7, { tbsp: 12 }, ['chia']],
 
   // ── Oils, sweeteners, condiments ───────────────────────────────
@@ -149,6 +151,7 @@ const ROWS = [
   ['Coffee, black', 1, 0.1, 0, 0, { cup: 237, mug: 350, shot: 30 }, ['coffee', 'black coffee', 'americano', 'espresso'], { density: 1 }],
   ['Tea, unsweetened', 1, 0, 0.3, 0, { cup: 237, mug: 350 }, ['tea', 'green tea', 'black tea'], { density: 1 }],
   ['Orange juice', 45, 0.7, 10.4, 0.2, { cup: 248, glass: 248 }, ['oj', 'juice'], { density: 1.04 }],
+  ['Apple juice', 46, 0.1, 11.3, 0.1, { cup: 248, glass: 248 }, [], { density: 1.04 }],
   ['Cola', 42, 0, 10.6, 0, { can: 368, bottle: 591, glass: 248 }, ['coke', 'soda', 'pepsi', 'soft drink'], { density: 1.04 }],
   ['Beer', 43, 0.5, 3.6, 0, { can: 356, bottle: 356, pint: 473 }, ['lager', 'ale'], { density: 1.01, alcohol: true }],
   ['Red wine', 85, 0.1, 2.6, 0, { glass: 147 }, ['wine', 'white wine'], { density: 0.99, alcohol: true }],

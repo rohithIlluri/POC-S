@@ -1,20 +1,31 @@
 import { FOODS } from './lib/foods.js';
-import { makeIndex, parseMeal } from './lib/parse.js';
+import { makeIndex, parseMeal, suggest, splitSegment } from './lib/parse.js';
 import { nutrientsFor, total } from './lib/nutrition.js';
 import { ACTIVITY, GOALS, computeTargets, splitMacros } from './lib/targets.js';
-import { load, save, sanitize, dayKey, shiftDay, mealFor, emptyState } from './lib/store.js';
+import { load, save, sanitize, dayKey, shiftDay, mealFor, emptyState, setWeight, LB, IN } from './lib/store.js';
 import { lookupBarcode, isBarcode } from './lib/lookup.js';
 
 // ── state ────────────────────────────────────────────────────────────
 let state = load();
 let index = buildIndex();
 let viewDay = dayKey();
+let followToday = true; // keep showing "today" across midnight unless the user navigated away
 const draft = { text: '', overrides: {}, meal: null, items: [] };
 
 function buildIndex() { return makeIndex([...state.custom, ...FOODS]); }
 function allFoods() { return [...state.custom, ...FOODS]; }
 function findFood(id) { return allFoods().find((f) => f.id === id) || null; }
-function persist() { save(state); }
+let saveWarned = false;
+function persist() {
+  try { save(state); saveWarned = false; } catch {
+    // Deferred so it isn't replaced by the action's own "Logged…" toast.
+    if (!saveWarned) setTimeout(() => toast('Couldn’t save — this browser’s storage is full or blocked. Export your data from Settings.', null, 8000));
+    saveWarned = true;
+  }
+}
+function goDay(key) { viewDay = key; followToday = key === dayKey(); draft.meal = null; render(); }
+function imperial() { return state.settings.units === 'imperial'; }
+const showKg = (kg) => (imperial() ? `${g1(kg / LB)} lb` : `${g1(kg)} kg`);
 
 function targets() {
   const kg = state.profile.kg || 70;
@@ -66,6 +77,7 @@ function shell() {
     </form>
     <div class="chips" id="chips"></div>
     <section id="log"></section>
+    <section class="weight" id="weight"></section>
     <p class="foot">Stored only on this device · no account · no tracking</p>`;
 
   const q = $('#q');
@@ -86,6 +98,17 @@ function shell() {
   $('#log').addEventListener('change', (e) => {
     const inp = e.target.closest('input[data-entry]');
     if (inp) regram(inp.dataset.entry, parseFloat(inp.value));
+    const sel = e.target.closest('select[data-move]');
+    if (sel) moveEntry(sel.dataset.move, sel.value);
+  });
+  $('#weight').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const v = parseFloat($('#wIn').value);
+    if (!(v > 0)) return;
+    const kg = imperial() ? v * LB : v;
+    if (kg < 20 || kg > 400) { toast('That weight looks off — check the units in Settings.'); return; }
+    setWeight(state, viewDay, kg); persist(); render();
+    toast(`Weight saved · ${showKg(kg)}`);
   });
 }
 
@@ -117,6 +140,7 @@ function render() {
   renderPreview();
   renderChips();
   renderLog();
+  renderWeight();
 }
 
 function renderSummary() {
@@ -191,13 +215,17 @@ function renderPreview(keepInputs = false) {
   }
   ul.innerHTML = draft.items.map((it) => {
     if (!it.food) {
-      return `<li class="miss"><div class="nm">Not found: <b>${esc(it.name)}</b></div>
-        <button type="button" class="link" data-act="newfood" data-name="${esc(it.name)}">Add food</button></li>`;
+      const sug = suggest(index, it.name);
+      const label = splitSegment(it.raw).name || it.raw;
+      return `<li class="miss"><div class="nm">Not found: <b>${esc(it.raw)}</b>${sug.length ? `<small class="sug">Did you mean ${
+        sug.map((f) => `<button type="button" class="link" data-act="usefood" data-raw="${esc(it.raw)}" data-food="${esc(f.id)}">${esc(f.name)}</button>`).join(', ')}?</small>` : ''}</div>
+        <button type="button" class="link" data-act="newfood" data-name="${esc(label)}">Add food</button></li>`;
     }
     return `<li>
-      <div class="nm"><b>${esc(it.food.name)}</b><small>${esc(it.label)}${it.approx ? ' · estimated, check grams' : ''} · P ${g1(it.p)} C ${g1(it.c)} F ${g1(it.f)}</small></div>
+      <div class="nm"><b>${esc(it.food.name)}</b><small>${esc(it.label)}${it.approx ? ' · estimated, check grams' : ''}${it.partial ? ` · closest match for “${esc(it.name)}”` : ''} · P ${g1(it.p)} C ${g1(it.c)} F ${g1(it.f)}</small></div>
       <label class="grams"><input type="number" inputmode="decimal" min="0" step="any" value="${it.grams}" data-raw="${esc(it.raw)}" aria-label="Grams of ${esc(it.food.name)}">g</label>
       <div class="kc num">${it.approx ? '~' : ''}${fmt(it.kcal)} kcal</div>
+      ${it.partial ? `<div class="alt"><button type="button" class="link" data-act="newfood" data-name="${esc(splitSegment(it.raw).name || it.raw)}">Not it? Add “${esc(splitSegment(it.raw).name || it.raw)}”</button></div>` : ''}
     </li>`;
   }).join('');
 }
@@ -234,12 +262,41 @@ function renderLog() {
     const t = total(list);
     return `<div class="meal"><h2><span>${cap(meal)}</span><span class="num">${fmt(t.kcal)} kcal</span></h2><ul class="entries">${
       list.map((e) => `<li>
-        <div class="nm"><b>${esc(e.name)}</b><small class="num">P ${g1(e.p)} · C ${g1(e.c)} · F ${g1(e.f)}</small></div>
+        <div class="nm"><b>${esc(e.name)}</b><small class="num">P ${g1(e.p)} · C ${g1(e.c)} · F ${g1(e.f)} ·
+          <select class="move" data-move="${esc(e.id)}" aria-label="Move ${esc(e.name)} to another meal"><option value="" selected>move</option>${
+            MEALS.filter((m) => m !== e.meal).map((m) => `<option value="${m}">${cap(m)}</option>`).join('')}</select></small></div>
         <label class="grams"><input type="number" inputmode="decimal" min="0" step="any" value="${e.grams}" data-entry="${esc(e.id)}" aria-label="Grams of ${esc(e.name)}">g</label>
         <div class="kc num">${fmt(e.kcal)}</div>
         <button class="del" data-act="del" data-id="${esc(e.id)}" aria-label="Remove ${esc(e.name)}">${ICON.x}</button>
       </li>`).join('')}</ul></div>`;
   }).join('');
+}
+
+function renderWeight() {
+  const ws = state.weights;
+  const todays = ws.find((w) => w.d === viewDay);
+  const recent = ws.filter((w) => w.d >= shiftDay(dayKey(), -90));
+  let spark = '', trend = '';
+  if (recent.length >= 2) {
+    const kgs = recent.map((w) => w.kg);
+    const lo = Math.min(...kgs), hi = Math.max(...kgs), span = hi - lo || 1;
+    const t0 = Date.parse(recent[0].d), t1 = Date.parse(recent[recent.length - 1].d), tspan = t1 - t0 || 1;
+    const pts = recent.map((w) => `${(((Date.parse(w.d) - t0) / tspan) * 100).toFixed(2)},${(28 - ((w.kg - lo) / span) * 26).toFixed(2)}`).join(' ');
+    spark = `<svg class="spark" viewBox="0 0 100 30" preserveAspectRatio="none" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>`;
+    const diff = recent[recent.length - 1].kg - recent[0].kg;
+    const days = Math.round(tspan / 86400000);
+    trend = `${diff > 0 ? '+' : diff < 0 ? '−' : '±'}${showKg(Math.abs(diff))} over ${days} day${days === 1 ? '' : 's'}`;
+  }
+  const latest = ws[ws.length - 1];
+  const unit = imperial() ? 'lb' : 'kg';
+  const val = todays ? (imperial() ? +(todays.kg / LB).toFixed(1) : todays.kg) : '';
+  $('#weight').innerHTML = `<form class="wform" autocomplete="off">
+    <h2><span>Weight</span><span class="num">${latest ? showKg(latest.kg) : ''}</span></h2>
+    ${spark}${trend ? `<p class="note num">${trend}</p>` : ''}
+    <div class="wrow">
+      <label class="grams"><input id="wIn" type="number" inputmode="decimal" min="0" step="0.1" value="${val}" placeholder="—" aria-label="Weight on ${esc(dayTitle(viewDay))} in ${unit}">${unit}</label>
+      <button class="btn ghost">${todays ? 'Update' : 'Save'}</button>
+    </div></form>`;
 }
 
 // ── actions ──────────────────────────────────────────────────────────
@@ -249,8 +306,8 @@ function entryTime() {
   return new Date(y, m - 1, d, 12).getTime();
 }
 
-function addEntries(list) {
-  (state.days[viewDay] ||= []).push(...list);
+function addEntries(list, day = viewDay) {
+  (state.days[day] ||= []).push(...list);
   persist();
 }
 
@@ -268,11 +325,11 @@ function logDraft() {
   const q = $('#q'); q.value = ''; autosize(q);
   render();
   const sum = total(added);
-  toast(`Logged ${added.length === 1 ? added[0].name : `${added.length} items`} · ${fmt(sum.kcal)} kcal`, () => removeIds(added.map((a) => a.id)));
+  const day = viewDay;
+  toast(`Logged ${added.length === 1 ? added[0].name : `${added.length} items`} · ${fmt(sum.kcal)} kcal`, () => removeIds(added.map((a) => a.id), day));
 }
 
-function removeIds(ids) {
-  const day = viewDay;
+function removeIds(ids, day = viewDay) {
   state.days[day] = dayEntries(day).filter((e) => !ids.includes(e.id));
   if (!state.days[day].length) delete state.days[day];
   persist(); render();
@@ -294,36 +351,55 @@ function regram(id, grams) {
   persist(); render();
 }
 
+function moveEntry(id, meal) {
+  const e = dayEntries().find((x) => x.id === id);
+  if (!e || !MEALS.includes(meal)) return;
+  e.meal = meal; persist(); render();
+}
+
 function onClick(e) {
   const close = e.target.closest('[data-close]');
   if (close) { close.closest('dialog')?.close(); return; }
   const b = e.target.closest('[data-act]');
   if (!b || b.disabled) return;
   const act = b.dataset.act;
-  if (act === 'prev') { viewDay = shiftDay(viewDay, -1); draft.meal = null; render(); }
-  else if (act === 'next') { if (viewDay < dayKey()) { viewDay = shiftDay(viewDay, 1); draft.meal = null; render(); } }
-  else if (act === 'day') { viewDay = b.dataset.day; draft.meal = null; render(); }
+  if (act === 'prev') goDay(shiftDay(viewDay, -1));
+  else if (act === 'next') { if (viewDay < dayKey()) goDay(shiftDay(viewDay, 1)); }
+  else if (act === 'day') goDay(b.dataset.day);
+  else if (act === 'usefood') {
+    const food = findFood(b.dataset.food);
+    if (!food) return;
+    const { qty, unit } = splitSegment(b.dataset.raw);
+    const seg = [qty ?? '', unit ? unit.word : '', food.name].filter((x) => x !== '').join(' ');
+    draft.text = draft.text.replace(b.dataset.raw, seg);
+    const q = $('#q'); q.value = draft.text; autosize(q); renderPreview();
+  } else if (act === 'editfood') {
+    const food = state.custom.find((f) => f.id === b.dataset.id);
+    if (food) openFoodForm({ food, onSaved: () => openSettings() });
+  }
   else if (act === 'settings') openSettings();
   else if (act === 'scan') openScan();
   else if (act === 'newfood') openFoodForm({ name: b.dataset.name });
   else if (act === 'del') {
     const entry = dayEntries().find((x) => x.id === b.dataset.id);
     if (!entry) return;
-    removeIds([entry.id]);
-    toast(`Removed ${entry.name}`, () => { addEntries([entry]); render(); });
+    const day = viewDay;
+    removeIds([entry.id], day);
+    toast(`Removed ${entry.name}`, () => { addEntries([entry], day); render(); });
   } else if (act === 'relog') {
     const src = recents()[+b.dataset.i];
     if (!src) return;
     const food = src.foodId && findFood(src.foodId);
     const n = food ? nutrientsFor(food, src.grams) : { kcal: src.kcal, p: src.p, c: src.c, f: src.f };
     const entry = { ...src, ...n, id: uid(), t: entryTime(), meal: $('#meal').value };
-    addEntries([entry]); render();
-    toast(`Logged ${entry.name} · ${fmt(entry.kcal)} kcal`, () => removeIds([entry.id]));
+    const day = viewDay;
+    addEntries([entry], day); render();
+    toast(`Logged ${entry.name} · ${fmt(entry.kcal)} kcal`, () => removeIds([entry.id], day));
   }
 }
 
 let toastTimer;
-function toast(msg, undo) {
+function toast(msg, undo, ms = 4500) {
   document.querySelector('.toast')?.remove();
   clearTimeout(toastTimer);
   const el = document.createElement('div');
@@ -331,7 +407,7 @@ function toast(msg, undo) {
   el.innerHTML = `<span>${esc(msg)}</span>${undo ? '<button type="button">Undo</button>' : ''}`;
   if (undo) el.querySelector('button').addEventListener('click', () => { el.remove(); undo(); });
   document.body.append(el);
-  toastTimer = setTimeout(() => el.remove(), 4500);
+  toastTimer = setTimeout(() => el.remove(), ms);
 }
 
 // ── settings ─────────────────────────────────────────────────────────
@@ -346,11 +422,11 @@ function openSettings() {
       <button type="button" data-sex="female" aria-pressed="${p.sex === 'female'}">Female</button>
       <button type="button" data-sex="male" aria-pressed="${p.sex === 'male'}">Male</button>
     </div>
-    <div class="row">
-      <label class="field"><span>Age</span><input name="age" type="number" inputmode="numeric" min="10" max="110" value="${p.age ?? ''}"></label>
-      <label class="field"><span>Height (cm)</span><input name="cm" type="number" inputmode="decimal" min="100" max="250" value="${p.cm ?? ''}"></label>
-      <label class="field"><span>Weight (kg)</span><input name="kg" type="number" inputmode="decimal" min="25" max="350" step="0.1" value="${p.kg ?? ''}"></label>
+    <div class="seg units" role="group" aria-label="Units">
+      <button type="button" data-units="metric" aria-pressed="${!imperial()}">kg · cm</button>
+      <button type="button" data-units="imperial" aria-pressed="${imperial()}">lb · ft</button>
     </div>
+    <div class="row" id="bodyRow"></div>
     <label class="field"><span>Activity</span><select name="activity">${ACTIVITY.map((a) => `<option value="${a.id}" ${a.id === p.activity ? 'selected' : ''}>${a.label}</option>`).join('')}</select></label>
     <label class="field"><span>Goal</span><select name="goal">${GOALS.map((g) => `<option value="${g.id}" ${g.id === p.goal ? 'selected' : ''}>${g.label}</option>`).join('')}</select></label>
     <label class="field"><span>Or set calories yourself (kcal)</span><input name="override" type="number" inputmode="numeric" min="800" max="8000" placeholder="Calculated" value="${state.override ?? ''}"></label>
@@ -377,6 +453,23 @@ function openSettings() {
 
   const form = dlg.querySelector('form');
   form.addEventListener('submit', (e) => e.preventDefault());
+  const bodyRow = () => {
+    const pr = state.profile;
+    const age = `<label class="field"><span>Age</span><input name="age" type="number" inputmode="numeric" min="10" max="110" value="${pr.age ?? ''}"></label>`;
+    if (!imperial()) {
+      $('#bodyRow').innerHTML = age +
+        `<label class="field"><span>Height (cm)</span><input name="cm" type="number" inputmode="decimal" min="100" max="250" value="${pr.cm ? +pr.cm.toFixed(1) : ''}"></label>
+         <label class="field"><span>Weight (kg)</span><input name="kg" type="number" inputmode="decimal" min="25" max="350" step="0.1" value="${pr.kg ? +pr.kg.toFixed(1) : ''}"></label>`;
+      return;
+    }
+    const totalIn = pr.cm ? pr.cm / IN : null;
+    let ft = totalIn ? Math.floor(totalIn / 12) : '', inch = totalIn ? Math.round(totalIn - ft * 12) : '';
+    if (inch === 12) { ft += 1; inch = 0; }
+    $('#bodyRow').innerHTML = age +
+      `<label class="field"><span>Height (ft)</span><input name="ft" type="number" inputmode="numeric" min="3" max="8" value="${ft}"></label>
+       <label class="field"><span>(in)</span><input name="in" type="number" inputmode="numeric" min="0" max="11" value="${inch}"></label>
+       <label class="field"><span>Weight (lb)</span><input name="lb" type="number" inputmode="decimal" min="50" max="800" step="0.1" value="${pr.kg ? +(pr.kg / LB).toFixed(1) : ''}"></label>`;
+  };
   const update = () => {
     const t = targets();
     $('#goalResult').innerHTML = t
@@ -385,15 +478,18 @@ function openSettings() {
   };
   const renderCustom = () => {
     $('#customList').innerHTML = state.custom.length
-      ? state.custom.map((f) => `<li><div>${esc(f.name)}<small class="num">${g1(f.kcal)} kcal · P ${g1(f.p)} C ${g1(f.c)} F ${g1(f.f)} per 100 g${f.barcode ? ' · ' + esc(f.barcode) : ''}</small></div>
+      ? state.custom.map((f) => `<li><div><button type="button" class="link" data-act="editfood" data-id="${esc(f.id)}">${esc(f.name)}</button><small class="num">${g1(f.kcal)} kcal · P ${g1(f.p)} C ${g1(f.c)} F ${g1(f.f)} per 100 g${f.barcode ? ' · ' + esc(f.barcode) : ''}</small></div>
           <button type="button" class="del" data-sact="delfood" data-id="${esc(f.id)}" aria-label="Delete ${esc(f.name)}">${ICON.x}</button></li>`).join('')
       : '<li class="note">Foods you add or scan appear here.</li>';
   };
   form.addEventListener('input', (e) => {
     const { name, value, checked } = e.target;
-    if (['age', 'cm', 'kg'].includes(name)) {
-      const v = parseFloat(value);
-      if (Number.isFinite(v) && v > 0) state.profile[name] = v; else delete state.profile[name];
+    const setP = (k, v) => { if (Number.isFinite(v) && v > 0) state.profile[k] = v; else delete state.profile[k]; };
+    if (['age', 'cm', 'kg'].includes(name)) setP(name, parseFloat(value));
+    else if (name === 'lb') setP('kg', parseFloat(value) * LB);
+    else if (name === 'ft' || name === 'in') {
+      const ft = parseFloat(form.elements.ft.value) || 0, inch = parseFloat(form.elements.in.value) || 0;
+      setP('cm', ft || inch ? (ft * 12 + inch) * IN : NaN);
     } else if (name === 'activity' || name === 'goal') state.profile[name] = value;
     else if (name === 'override') { const v = parseFloat(value); state.override = Number.isFinite(v) && v >= 800 ? Math.round(v) : null; }
     else if (name === 'lookups') state.settings.lookups = checked;
@@ -401,6 +497,12 @@ function openSettings() {
     persist(); update(); render();
   });
   form.addEventListener('click', (e) => {
+    const un = e.target.closest('[data-units]');
+    if (un) {
+      state.settings.units = un.dataset.units;
+      form.querySelectorAll('[data-units]').forEach((b) => b.setAttribute('aria-pressed', String(b === un)));
+      persist(); bodyRow(); render(); return;
+    }
     const sx = e.target.closest('[data-sex]');
     if (sx) {
       state.profile.sex = sx.dataset.sex;
@@ -434,8 +536,8 @@ function openSettings() {
       toast('Imported');
     } catch { alert('That file is not a Gram export.'); }
   });
-  update(); renderCustom();
-  dlg.showModal();
+  bodyRow(); update(); renderCustom();
+  if (!dlg.open) dlg.showModal();
 }
 
 function exportData() {
@@ -448,21 +550,24 @@ function exportData() {
 }
 
 // ── custom food form ─────────────────────────────────────────────────
-function openFoodForm({ name = '', barcode = '', onSaved } = {}) {
+function openFoodForm({ name = '', barcode = '', food: editing = null, onSaved } = {}) {
   const dlg = $('#food');
+  if (editing) { name = editing.name; barcode = editing.barcode || ''; }
+  const srv = editing && editing.portions.serving !== 100 ? editing.portions.serving : '';
+  const pre = (k) => (editing ? editing[k] : '');
   dlg.innerHTML = `<form class="sheet" id="foodForm">
-    <header><h3>Add a food</h3><button type="button" class="icon" data-close aria-label="Close">${ICON.x}</button></header>
+    <header><h3>${editing ? 'Edit food' : 'Add a food'}</h3><button type="button" class="icon" data-close aria-label="Close">${ICON.x}</button></header>
     <p class="note">Copy the numbers from the nutrition label for exact results.</p>
     <label class="field"><span>Name</span><input name="name" required maxlength="80" value="${esc(name)}"></label>
     <div class="row">
       <label class="field"><span>Values are per</span><select name="basis"><option value="100">100 g / ml</option><option value="serving">Serving</option></select></label>
-      <label class="field"><span>Serving size (g)</span><input name="serving" type="number" inputmode="decimal" min="0" step="any" placeholder="optional"></label>
+      <label class="field"><span>Serving size (g)</span><input name="serving" type="number" inputmode="decimal" min="0" step="any" placeholder="optional" value="${srv}"></label>
     </div>
     <div class="row">
-      <label class="field"><span>Calories</span><input name="kcal" type="number" inputmode="decimal" min="0" step="any" required></label>
-      <label class="field"><span>Protein g</span><input name="p" type="number" inputmode="decimal" min="0" step="any" required></label>
-      <label class="field"><span>Carbs g</span><input name="c" type="number" inputmode="decimal" min="0" step="any" required></label>
-      <label class="field"><span>Fat g</span><input name="f" type="number" inputmode="decimal" min="0" step="any" required></label>
+      <label class="field"><span>Calories</span><input name="kcal" type="number" inputmode="decimal" min="0" step="any" required value="${pre('kcal')}"></label>
+      <label class="field"><span>Protein g</span><input name="p" type="number" inputmode="decimal" min="0" step="any" required value="${pre('p')}"></label>
+      <label class="field"><span>Carbs g</span><input name="c" type="number" inputmode="decimal" min="0" step="any" required value="${pre('c')}"></label>
+      <label class="field"><span>Fat g</span><input name="f" type="number" inputmode="decimal" min="0" step="any" required value="${pre('f')}"></label>
     </div>
     <p class="note" id="foodErr" role="alert"></p>
     <div class="btns"><button class="btn" id="saveFood">Save food</button></div>
@@ -481,18 +586,18 @@ function openFoodForm({ name = '', barcode = '', onSaved } = {}) {
     const k = basis === 'serving' ? 100 / serving : 1;
     const r1 = (x) => Math.round(x * k * 10) / 10;
     const food = {
-      id: 'custom-' + uid(), name: nm, kcal: r1(vals[0]), p: r1(vals[1]), c: r1(vals[2]), f: r1(vals[3]),
+      id: editing ? editing.id : 'custom-' + uid(), name: nm, kcal: r1(vals[0]), p: r1(vals[1]), c: r1(vals[2]), f: r1(vals[3]),
       portions: serving > 0 ? { serving } : { serving: 100 }, def: 'serving', aliases: [], custom: true,
       ...(barcode ? { barcode } : {}),
     };
-    state.custom = [food, ...state.custom.filter((f) => f.name.toLowerCase() !== nm.toLowerCase())];
+    state.custom = [food, ...state.custom.filter((f) => f.id !== food.id && f.name.toLowerCase() !== nm.toLowerCase())];
     persist(); index = buildIndex();
     dlg.close();
     onSaved?.();
     renderPreview();
     toast(`Saved ${nm}`);
   });
-  dlg.showModal();
+  if (!dlg.open) dlg.showModal();
 }
 
 // ── barcode ──────────────────────────────────────────────────────────
@@ -516,10 +621,11 @@ async function openScan() {
     <p class="note" id="scanMsg" role="status"></p>
     <div class="btns" id="scanBtns"><button type="button" class="btn" id="useCode">Use code</button></div>
   </form>`;
+  stopCamera();
   dlg.addEventListener('close', stopCamera, { once: true });
   $('#useCode').addEventListener('click', () => handleCode($('#code').value.trim()));
   dlg.querySelector('form').addEventListener('submit', (e) => { e.preventDefault(); handleCode($('#code').value.trim()); });
-  dlg.showModal();
+  if (!dlg.open) dlg.showModal();
   if (!canDetect) { $('#code').focus(); return; }
   try {
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
@@ -589,7 +695,12 @@ function useScanned(food) {
 shell();
 render();
 // Re-render when the date rolls over or the tab returns.
-document.addEventListener('visibilitychange', () => { if (!document.hidden) render(); });
+function checkRollover() {
+  if (followToday && viewDay !== dayKey()) { viewDay = dayKey(); draft.meal = null; }
+  render();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkRollover(); });
+setInterval(() => { if (!document.hidden && followToday && viewDay !== dayKey()) checkRollover(); }, 60_000);
 window.addEventListener('storage', (e) => { if (e.key === 'gram.v1') { state = load(); index = buildIndex(); render(); } });
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});

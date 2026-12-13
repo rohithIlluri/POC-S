@@ -63,3 +63,25 @@ test('Open Food Facts product → food', () => {
   assert.equal(productToFood({ status: 1, product: { nutriments: {} } }, '12345678'), null);
   assert.ok(isBarcode('5000000000001') && !isBarcode('12a45678') && !isBarcode('123'));
 });
+
+import { setWeight, LB } from '../web/lib/store.js';
+
+test('weights: one per day, sorted, latest drives the profile', () => {
+  const s = emptyState();
+  setWeight(s, '2026-12-10', 81.2);
+  setWeight(s, '2026-12-08', 82);
+  setWeight(s, '2026-12-10', 80.9); // replace same day
+  assert.deepEqual(s.weights, [{ d: '2026-12-08', kg: 82 }, { d: '2026-12-10', kg: 80.9 }]);
+  assert.equal(s.profile.kg, 80.9);
+  setWeight(s, '2026-12-10', 0); // delete
+  assert.equal(s.weights.length, 1);
+  assert.equal(s.profile.kg, 82);
+});
+
+test('sanitize weights and units', () => {
+  const s = sanitize({ settings: { units: 'imperial' }, weights: [{ d: '2026-01-02', kg: 80 }, { d: 'x', kg: 80 }, { d: '2026-01-01', kg: 5000 }, { d: '2026-01-01', kg: 81 }] });
+  assert.equal(s.settings.units, 'imperial');
+  assert.deepEqual(s.weights, [{ d: '2026-01-01', kg: 81 }, { d: '2026-01-02', kg: 80 }]);
+  assert.equal(sanitize({ settings: { units: 'furlongs' } }).settings.units, 'metric');
+  assert.ok(Math.abs(180 * LB - 81.65) < 0.01);
+});

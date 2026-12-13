@@ -43,11 +43,21 @@ const NAMED = {
   bar: 'bar', bars: 'bar', bag: 'bag', bags: 'bag', block: 'block', patty: 'patty', patties: 'patty',
   wedge: 'wedge', wedges: 'wedge', leaf: 'leaf', leaves: 'leaf', spear: 'spear', spears: 'spear',
   floret: 'floret', florets: 'floret', box: 'box', cube: 'cube', cubes: 'cube',
+  splash: 'splash', splashes: 'splash', dash: 'splash', drizzle: 'drizzle',
 };
 
-const VOL_ML = { cup: 240, tbsp: 15, tsp: 5, glass: 240, mug: 350, can: 355, bottle: 500, pint: 473, shot: 30 };
+const VOL_ML = { cup: 240, tbsp: 15, tsp: 5, glass: 240, mug: 350, can: 355, bottle: 500, pint: 473, shot: 30, splash: 30, drizzle: 5 };
+// Rough grams for loose amounts when a food has no density.
+const LOOSE_G = { splash: 30, drizzle: 5, handful: 30 };
 const COUNTABLE = ['piece', 'medium', 'large', 'small', 'slice'];
 const STOP = new Set(['of', 'some', 'the', 'my', 'fresh', 'plain', 'x']);
+// Food nouns that are also in MODIFIERS: a dish word like "soup" left unexplained means a partial match.
+const FOODWORDS = new Set(['salad', 'sauce', 'oil', 'milk', 'juice', 'soup', 'butter', 'cream', 'bread', 'cheese', 'powder', 'bar', 'mix']);
+// Descriptors: help rank, but can't be the only thing that matches.
+const MODIFIERS = new Set(['mixed', 'grilled', 'baked', 'boiled', 'fried', 'roast', 'roasted', 'steamed', 'raw', 'cooked', 'dry',
+  'whole', 'white', 'brown', 'green', 'red', 'black', 'sweet', 'small', 'medium', 'large', 'baby', 'sliced', 'deli', 'frozen',
+  'canned', 'unsweetened', 'nonfat', 'full', 'fat', 'low', 'light', 'homemade', 'salad', 'sauce', 'oil', 'milk', 'juice', 'soup',
+  'butter', 'cream', 'bread', 'cheese', 'powder', 'bar', 'mix', 'fillet', 'piece', 'slice', 'organic', 'skinless', 'boneless', 'lean']);
 
 function singular(w) {
   if (w.length <= 3 || /(ss|us|is)$/.test(w)) return w;
@@ -85,26 +95,63 @@ export function matchFood(index, name) {
   let best = null;
   for (const entry of index) {
     for (const cand of entry.names) {
-      let score;
+      let score, partial = false;
       if (cand.join(' ') === qj) score = 2;
       else {
-        let hit = 0;
+        let hit = 0, core = false;
         for (const ct of cand) {
           let m = 0;
           for (const qt of q) m = Math.max(m, tokenMatch(qt, ct));
           hit += m;
+          if (m && !MODIFIERS.has(ct)) core = true;
         }
+        if (!core && cand.length > 1) continue;
         const coverC = hit / cand.length, coverQ = hit / q.length;
         if (coverC < 0.5) continue;
         score = 0.6 * coverC + 0.4 * coverQ;
+        // Partial: the query has a real word (not a descriptor) that this food doesn't explain.
+        partial = q.some((qt) => !(MODIFIERS.has(qt) && !FOODWORDS.has(qt)) && !cand.some((ct) => tokenMatch(qt, ct)));
       }
-      if (score < 0.5) continue;
+      if (score <= 0.5) continue; // exactly half is a coin toss — let the user decide
       if (!best || score > best.score + 1e-9 || (Math.abs(score - best.score) < 1e-9 && entry.order < best.order)) {
-        best = { food: entry.food, score, order: entry.order };
+        best = { food: entry.food, score, order: entry.order, partial };
       }
     }
   }
-  return best && { food: best.food, score: best.score };
+  return best && { food: best.food, score: best.score, partial: best.partial };
+}
+
+/** 0.6 when two longer words are one or two edits apart (typos), else 0. */
+function typo(a, b) {
+  if (a.length < 4 || b.length < 4 || Math.abs(a.length - b.length) > 2) return 0;
+  const max = Math.min(a.length, b.length) >= 7 ? 2 : 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length] <= max ? 0.6 : 0;
+}
+
+/** Up to n loose candidates for an unmatched name (for "Did you mean"). */
+export function suggest(index, name, n = 3) {
+  const q = words(name);
+  if (!q.length) return [];
+  const scored = [];
+  for (const entry of index) {
+    let best = 0;
+    for (const cand of entry.names) {
+      let hit = 0;
+      for (const ct of cand) { let m = 0; for (const qt of q) m = Math.max(m, tokenMatch(qt, ct), typo(qt, ct)); hit += m; }
+      if (hit) best = Math.max(best, 0.5 * (hit / cand.length) + 0.5 * (hit / q.length));
+    }
+    if (best >= 0.3) scored.push({ food: entry.food, s: best, o: entry.order });
+  }
+  scored.sort((a, b) => b.s - a.s || a.o - b.o);
+  const out = [], seen = new Set();
+  for (const x of scored) { if (!seen.has(x.food.id)) { seen.add(x.food.id); out.push(x.food); } if (out.length >= n) break; }
+  return out;
 }
 
 function parseNumberToken(t) {
@@ -202,8 +249,9 @@ export function resolveGrams(food, qty, unit) {
   const fmt = (x) => +x.toFixed(2);
 
   if (!unit) {
-    const countable = COUNTABLE.some((k) => k in portions);
-    if (qty !== null && !countable && qty >= 20) return { grams: qty, approx: false, label: `${fmt(qty)} g` };
+    const countKey = COUNTABLE.includes(defKey) ? defKey : COUNTABLE.find((k) => k in portions);
+    if (qty !== null && countKey) return { grams: n * portions[countKey], approx: false, label: `${fmt(n)} ${countKey}` };
+    if (qty !== null && qty >= 20) return { grams: qty, approx: false, label: `${fmt(qty)} g` };
     return { grams: n * defG, approx: false, label: `${fmt(n)} ${defLabel}` };
   }
   if (unit.kind === 'mass') return { grams: n * unit.factor, approx: false, label: `${fmt(n)} ${unit.word}` };
@@ -215,7 +263,7 @@ export function resolveGrams(food, qty, unit) {
   if (key === 'serving' || key === 'piece') return { grams: n * defG, approx: !defKey, label: `${fmt(n)} ${defLabel}` };
   if (key in VOL_ML && food.density) return { grams: n * VOL_ML[key] * food.density, approx: false, label: `${fmt(n)} ${key}` };
   if (key === 'bowl' && portions.cup) return { grams: n * portions.cup * 1.5, approx: true, label: `${fmt(n)} bowl` };
-  if (key === 'handful') return { grams: n * 30, approx: true, label: `${fmt(n)} handful` };
+  if (key in LOOSE_G) return { grams: n * LOOSE_G[key], approx: true, label: `${fmt(n)} ${key}` };
   if (['small', 'medium', 'large', 'jumbo'].includes(key) && defKey) {
     const scale = { small: 0.75, medium: 1, large: 1.3, jumbo: 1.6 }[key];
     return { grams: n * defG * scale, approx: true, label: `${fmt(n)} ${key}` };
@@ -226,6 +274,7 @@ export function resolveGrams(food, qty, unit) {
 /** Split free text into item segments. */
 export function segments(text) {
   return text
+    .replace(/\s+and\s+(a\s+)?half\b/gi, ' ½')
     .split(/[\n,;+&]|\band\b|\bwith\b|\bplus\b/i)
     .map((s) => s.trim())
     .filter((s) => /[a-z]/i.test(s));
@@ -236,9 +285,9 @@ export function parseMeal(text, index) {
   return segments(text).map((raw) => {
     const { qty, unit, name } = splitSegment(raw);
     const m = name ? matchFood(index, name) : null;
-    if (!m) return { raw, name: name || raw, food: null, grams: 0, approx: false, label: '' };
+    if (!m) return { raw, name: raw, food: null, grams: 0, approx: false, partial: false, label: '' };
     const g = resolveGrams(m.food, qty, unit);
     const grams = Math.round(g.grams * 10) / 10;
-    return { raw, name, food: m.food, grams, approx: g.approx, label: g.label, ...nutrientsFor(m.food, grams) };
+    return { raw, name, food: m.food, grams, approx: g.approx, partial: m.partial, label: g.label, ...nutrientsFor(m.food, grams) };
   });
 }
