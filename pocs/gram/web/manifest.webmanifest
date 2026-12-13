@@ -1,15 +1,35 @@
 {
+  "id": "/",
   "name": "Gram — private calorie tracker",
   "short_name": "Gram",
-  "description": "Precise calorie tracking. No account. Everything stays on your device.",
+  "description": "Precise calorie tracking. Type what you ate, get exact grams. No account — everything stays on your device.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "launch_handler": { "client_mode": ["focus-existing", "auto"] },
+  "orientation": "any",
   "background_color": "#fafaf9",
   "theme_color": "#fafaf9",
+  "categories": ["health", "food", "lifestyle"],
+  "prefer_related_applications": false,
   "icons": [
     { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
-    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
-    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    {
+      "name": "Log food",
+      "short_name": "Log",
+      "description": "Open straight to the food input",
+      "url": "./?action=log",
+      "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ],
+  "screenshots": [
+    { "src": "screenshots/phone.png", "sizes": "780x1688", "type": "image/png", "form_factor": "narrow", "label": "Today: calories left, macros and a weighed breakfast" },
+    { "src": "screenshots/desktop.png", "sizes": "1280x800", "type": "image/png", "form_factor": "wide", "label": "Type a meal and every item is weighed in grams" }
   ]
 }

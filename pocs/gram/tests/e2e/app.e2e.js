@@ -371,3 +371,96 @@ test('screens: phone light/dark and desktop render without overflow', async () =
     await ctx.close();
   }
 });
+
+// ── Chrome-specific ──────────────────────────────────────────────────
+test('chrome: installable with no manifest errors; install button drives the prompt', async () => {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(base);
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  const cdp = await ctx.newCDPSession(page);
+  assert.deepEqual((await cdp.send('Page.getInstallabilityErrors')).installabilityErrors, []);
+  assert.deepEqual((await cdp.send('Page.getAppManifest')).errors, []);
+  // Chrome fires beforeinstallprompt when the site is installable; simulate it.
+  assert.equal(await page.isVisible('[data-act="install"]'), false);
+  await page.evaluate(() => {
+    const e = new Event('beforeinstallprompt', { cancelable: true });
+    e.prompt = () => { window.__prompted = true; return Promise.resolve(); };
+    e.userChoice = Promise.resolve({ outcome: 'accepted' });
+    window.dispatchEvent(e);
+    window.__defaultPrevented = e.defaultPrevented;
+  });
+  assert.equal(await page.evaluate(() => window.__defaultPrevented), true, 'mini-infobar suppressed');
+  await page.click('[data-act="install"]');
+  assert.equal(await page.evaluate(() => window.__prompted), true);
+  assert.equal(await page.isVisible('[data-act="install"]'), false);
+  await page.evaluate(() => window.dispatchEvent(new Event('appinstalled')));
+  await waitText(page, '.toast', /Installed/);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('chrome: asks for persistent storage once there is data to protect', async () => {
+  const ctx = await browser.newContext({ serviceWorkers: 'block' });
+  await ctx.addInitScript(() => {
+    window.__persistCalls = 0;
+    let granted = false;
+    Object.defineProperty(navigator, 'storage', { configurable: true, value: {
+      persisted: async () => granted,
+      persist: async () => { window.__persistCalls++; granted = true; return true; },
+      estimate: async () => ({ usage: 0, quota: 1 }),
+    } });
+  });
+  const page = await ctx.newPage();
+  await page.goto(base);
+  assert.equal(await page.evaluate(() => window.__persistCalls), 0, 'not on first visit');
+  await logText(page, '1 apple');
+  await page.waitForFunction(() => window.__persistCalls === 1);
+  await logText(page, '1 banana');
+  assert.equal(await page.evaluate(() => window.__persistCalls), 1, 'asked only once');
+  await page.click('[data-act="settings"]');
+  await waitText(page, '#persistNote', /Storage is protected/);
+  await ctx.close();
+});
+
+test('chrome desktop: "/" focuses the input, Esc leaves it, title shows kcal left', async () => {
+  const { ctx, page, errors } = await open({ viewport: { width: 1366, height: 860 } });
+  await setProfile(page);
+  assert.match(await page.title(), /^2,760 kcal left · Gram$/);
+  await page.keyboard.press('/');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'q');
+  await page.keyboard.type('1 apple/');
+  assert.equal(await page.inputValue('#q'), '1 apple/', '"/" types normally inside the input');
+  await page.keyboard.press('Escape');
+  assert.notEqual(await page.evaluate(() => document.activeElement.id), 'q');
+  await page.fill('#q', '1 apple'); await page.click('#logBtn');
+  assert.match(await page.title(), /^2,665 kcal left · Gram$/);
+  // Wide layout: two columns, input box to the right of the summary.
+  const hero = await page.locator('#hero').boundingBox(), compose = await page.locator('#compose').boundingBox();
+  assert.ok(compose.x > hero.x + hero.width, 'two-column layout on desktop');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('chrome: "Log food" app shortcut opens with the input focused', async () => {
+  const ctx = await browser.newContext({ serviceWorkers: 'block' });
+  const page = await ctx.newPage();
+  await page.goto(base + '?action=log');
+  assert.equal(new URL(page.url()).search, '', 'URL cleaned after handling');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'q');
+  await ctx.close();
+});
+
+test('chrome: modules load in parallel (modulepreload), not as an import waterfall', async () => {
+  const ctx = await browser.newContext({ serviceWorkers: 'block' });
+  const page = await ctx.newPage();
+  const started = {};
+  page.on('request', (r) => { const u = new URL(r.url()); started[u.pathname.split('/').pop()] = Date.now(); });
+  await page.goto(base, { waitUntil: 'load' });
+  const preloaded = await page.$$eval('link[rel=modulepreload]', (ls) => ls.map((l) => l.getAttribute('href')));
+  assert.equal(preloaded.length, 6);
+  for (const f of ['foods.js', 'parse.js', 'store.js']) assert.ok(started[f], `${f} requested`);
+  await ctx.close();
+});

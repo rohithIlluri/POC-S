@@ -192,3 +192,38 @@ input[type=number]::-webkit-inner-spin-button, input[type=number]::-webkit-outer
 .wrow .btn { padding: 6px 14px; }
 .list .link { text-align: left; }
 .preview .alt { grid-column: 1 / -1; font-size: 13px; margin-top: -4px; }
+
+.tr { display: flex; align-items: center; gap: 6px; }
+.install { font-size: 13px; font-weight: 600; border: 1px solid var(--faint); border-radius: 999px; padding: 5px 12px; color: var(--fg); }
+.install:hover { border-color: var(--muted); }
+.install[hidden] { display: none; }
+
+/* ── wide screens (desktop Chrome / installed app window) ───────── */
+@media (min-width: 960px) {
+  main {
+    max-width: 1040px;
+    display: grid;
+    grid-template-columns: minmax(0, 400px) minmax(0, 1fr);
+    grid-template-areas:
+      "top     top"
+      "hero    compose"
+      "hero    chips"
+      "macros  log"
+      "week    log"
+      "weight  log"
+      "foot    foot";
+    grid-template-rows: auto auto auto auto auto 1fr auto;
+    column-gap: 56px;
+    align-items: start;
+  }
+  .top { grid-area: top; }
+  #hero { grid-area: hero; }
+  #macros { grid-area: macros; }
+  #week { grid-area: week; }
+  #weight { grid-area: weight; align-self: start; }
+  #compose { grid-area: compose; margin-top: 18px; }
+  #log > .meal:first-child { margin-top: 12px; }
+  #chips { grid-area: chips; }
+  #log { grid-area: log; }
+  .foot { grid-area: foot; }
+}
