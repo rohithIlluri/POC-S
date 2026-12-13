@@ -460,7 +460,7 @@ test('chrome: modules load in parallel (modulepreload), not as an import waterfa
   page.on('request', (r) => { const u = new URL(r.url()); started[u.pathname.split('/').pop()] = Date.now(); });
   await page.goto(base, { waitUntil: 'load' });
   const preloaded = await page.$$eval('link[rel=modulepreload]', (ls) => ls.map((l) => l.getAttribute('href')));
-  assert.equal(preloaded.length, 6);
+  assert.equal(preloaded.length, 7);
   for (const f of ['foods.js', 'parse.js', 'store.js']) assert.ok(started[f], `${f} requested`);
   await ctx.close();
 });

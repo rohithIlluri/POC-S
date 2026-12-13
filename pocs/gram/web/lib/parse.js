@@ -44,6 +44,7 @@ const NAMED = {
   wedge: 'wedge', wedges: 'wedge', leaf: 'leaf', leaves: 'leaf', spear: 'spear', spears: 'spear',
   floret: 'floret', florets: 'floret', box: 'box', cube: 'cube', cubes: 'cube',
   splash: 'splash', splashes: 'splash', dash: 'splash', drizzle: 'drizzle',
+  plate: 'plate', plates: 'plate',
 };
 
 const VOL_ML = { cup: 240, tbsp: 15, tsp: 5, glass: 240, mug: 350, can: 355, bottle: 500, pint: 473, shot: 30, splash: 30, drizzle: 5 };
@@ -75,10 +76,14 @@ function words(s) {
 
 /** Build a matcher over foods (custom foods first so they win ties). */
 export function makeIndex(foods) {
-  return foods.map((food, order) => ({
+  const index = foods.map((food, order) => ({
     food, order,
     names: [food.name, ...(food.aliases || [])].map((n) => words(n)).filter((t) => t.length),
   }));
+  // Dish names that contain a list separator ("fish and chips") must not be split apart.
+  index.joined = [...new Set(foods.flatMap((f) => [f.name, ...(f.aliases || [])])
+    .map((n) => n.toLowerCase()).filter((n) => JOINER.test(n)))].sort((a, b) => b.length - a.length);
+  return index;
 }
 
 function tokenMatch(a, b) {
@@ -272,17 +277,27 @@ export function resolveGrams(food, qty, unit) {
 }
 
 /** Split free text into item segments. */
-export function segments(text) {
-  return text
-    .replace(/\s+and\s+(a\s+)?half\b/gi, ' ½')
+const JOINER = /[+&]|\b(and|with|plus)\b/i;
+const HOLD = { and: '\u0001', with: '\u0002', plus: '\u0003', '&': '\u0004', '+': '\u0005' };
+const UNHOLD = Object.fromEntries(Object.entries(HOLD).map(([k, v]) => [v, k]));
+const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Split a meal into item segments; `joined` lists dish names to keep whole. */
+export function segments(text, joined = []) {
+  let s = text.replace(/\s+and\s+(a\s+)?half\b/gi, ' ½');
+  for (const name of joined) {
+    const re = new RegExp(`(^|[^a-z])(${reEsc(name).replace(/\s+/g, '\\s+')})(?![a-z])`, 'gi');
+    s = s.replace(re, (_, pre, hit) => pre + hit.replace(/\band\b|\bwith\b|\bplus\b|[&+]/gi, (w) => HOLD[w.toLowerCase()]));
+  }
+  return s
     .split(/[\n,;+&]|\band\b|\bwith\b|\bplus\b/i)
-    .map((s) => s.trim())
-    .filter((s) => /[a-z]/i.test(s));
+    .map((x) => x.replace(/[\u0001-\u0005]/g, (c) => UNHOLD[c]).trim())
+    .filter((x) => /[a-z]/i.test(x));
 }
 
 /** Parse free text into items: {raw, name, food|null, grams, approx, label, kcal,p,c,f}. */
 export function parseMeal(text, index) {
-  return segments(text).map((raw) => {
+  return segments(text, index.joined).map((raw) => {
     const { qty, unit, name } = splitSegment(raw);
     const m = name ? matchFood(index, name) : null;
     if (!m) return { raw, name: raw, food: null, grams: 0, approx: false, partial: false, label: '' };

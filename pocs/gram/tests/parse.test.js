@@ -147,3 +147,13 @@ test('misses keep the typed text and offer typo-tolerant suggestions', () => {
   assert.ok(suggest(index, 'chiken')[0].id.startsWith('chicken'));
   assert.deepEqual(suggest(index, 'zzzz'), []);
 });
+
+test('dish names containing "and"/"with" stay whole; lists still split', () => {
+  const ids = (s) => parseMeal(s, index).map((i) => i.food?.id ?? null);
+  assert.deepEqual(ids('mac and cheese'), ['macaroni-and-cheese']);
+  assert.deepEqual(ids('fish and chips with ketchup'), ['fish-and-chips', 'ketchup']);
+  assert.deepEqual(ids('1 bowl hot and sour soup, 2 eggs and toast'), ['hot-and-sour-soup', 'egg', 'white-bread']);
+  assert.deepEqual(ids('rice and beans'), ['white-rice-cooked', 'black-beans-cooked']);
+  assert.deepEqual(ids('two and a half eggs').length, 1);
+  assert.equal(parseMeal('big mac', index)[0].food, null);
+});
