@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!-- The privacy promise, enforced by the browser: scripts, styles and data
+     may only come from this app. The single outbound exception is the
+     optional, off-by-default barcode lookup. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://world.openfoodfacts.org; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#fafaf9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0c0c0d" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="description" content="Private, precise calorie tracking. No account. Everything stays on your device.">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="app.css">
+<title>Gram</title>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<main id="app" aria-live="polite"></main>
+<dialog id="settings" aria-label="Settings"></dialog>
+<dialog id="food" aria-label="Food"></dialog>
+<dialog id="scan" aria-label="Scan barcode"></dialog>
+<noscript>Gram needs JavaScript. It runs entirely on your device.</noscript>
+</body>
+</html>
