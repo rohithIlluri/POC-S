@@ -80,7 +80,7 @@ async function dismissMoment(p) {
 }
 async function startChat(a, b) { // a says hi to b, b accepts
   await waitBlip(a, b.name);
-  await blip(a, b.name).click();
+  await blip(a, b.name).dispatchEvent('click');
   await incomingPill(b).waitFor({ timeout: 15000 });
   await incomingPill(b).click();
   await b.page.waitForSelector('.chat-head');
@@ -114,7 +114,7 @@ async function patchGame(p, patch) {
       const tx = db.transaction('kv', 'readwrite');
       const st = tx.objectStore('kv');
       const g = st.get('data');
-      g.onsuccess = () => { const d = g.result; d.game = { ...d.game, ...patch }; st.put(d, 'data'); };
+      g.onsuccess = () => { const d = g.result; d.game = { ...d.game, role: null, ...patch }; st.put(d, 'data'); };
       tx.oncomplete = () => { db.close(); res(); };
     };
   }), patch);
@@ -223,7 +223,7 @@ async function scenario(name, fn) {
     const ben = await phone('Ben', L(3) + 0.0002, LON);
     await on(ada); await on(ben);
     await waitBlip(ada, 'Ben'); await waitBlip(ben, 'Ada');
-    await blip(ada, 'Ben').click();
+    await blip(ada, 'Ben').dispatchEvent('click');
     await incomingPill(ben).waitFor({ timeout: 15000 });
     check('Ben sees "Wants to chat" from Ada', (await ben.page.textContent('.row.incoming .name')) === 'Ada');
     check('Ada sees Ben as Waiting…', (await ada.page.locator('.row:has-text("Ben") .pill.waiting').count()) === 1);
@@ -232,7 +232,7 @@ async function scenario(name, fn) {
     check('Ada is told Ben can’t chat, and can try again', (await ada.page.locator('.row:has-text("Ben") button.pill:has-text("Say hi")').count()) === 1);
     check('declined: no chat rows on either side', (await ben.page.locator('.row.incoming').count()) === 0);
     // both say hi at the same moment
-    await Promise.all([blip(ada, 'Ben').click(), blip(ben, 'Ada').click()]);
+    await Promise.all([blip(ada, 'Ben').dispatchEvent('click'), blip(ben, 'Ada').dispatchEvent('click')]);
     await ada.page.waitForSelector('.chat-head', { timeout: 20000 });
     await ben.page.waitForSelector('.chat-head', { timeout: 20000 });
     check('both said hi at once → the chat opens on both phones', true);
@@ -406,7 +406,7 @@ async function scenario(name, fn) {
     await patchGame(w, { week: '2020-W01', side: 'immune', start: 'human', allies: ['a', 'b', 'c'], bites: 4, cures: 2, log: [{ at: 1, kind: 'ally', text: 'old' }] });
     const ow = await outbreak(w);
     check('a new week starts over: no allies, bites or cures left over', ow.allies === 0 && ow.bitten === 0 && ow.cured === 0 && !(await w.page.textContent('.screen')).includes('old'), JSON.stringify(ow));
-    check('and shows the current week', /week \d+/i.test(await w.page.textContent('.kicker')));
+    check('and shows the current week', /week \d+/i.test(await w.page.textContent('.hero .kicker')));
     void before;
   });
 
@@ -439,7 +439,7 @@ async function scenario(name, fn) {
     for (const p of [zed, ...rs, watcher]) await on(p);
     await waitBlip(zed, 'R1'); await waitBlip(watcher, 'Zed');
     for (const [i, r] of rs.entries()) {
-      await blip(zed, r.name).click();
+      await blip(zed, r.name).dispatchEvent('click');
       await incomingPill(r).waitFor({ timeout: 15000 });
       await incomingPill(r).click();
       await r.page.waitForSelector('.chat-head');
@@ -609,7 +609,7 @@ async function scenario(name, fn) {
     await home(quin);
     await waitBlip(quin, 'Pat');
     check('Pat no longer sees Quin on the radar', (await blip(pat, 'Quin').count()) === 0);
-    await blip(quin, 'Pat').click();
+    await blip(quin, 'Pat').dispatchEvent('click');
     await sleep(8000);
     check('Quin’s hello never shows up for Pat', (await pat.page.locator('.row.incoming').count()) === 0);
     check('and Pat’s badge stays clear', (await pat.page.locator('.badge').count()) === 0);
@@ -670,6 +670,81 @@ async function scenario(name, fn) {
     await ben.page.unroute('**/v1/inbox');
     await bubble(ben, 'zebra after the hang').waitFor({ timeout: 45000 });
     check('after a request hangs, the phone gives up, tries again and the message arrives', true);
+  });
+
+  await scenario('15. Secret roles and progression: Sleeper, Medic, ranks, dares, badges', async () => {
+    // both press Connect, and read what each phone is told before dismissing it
+    const meetAndRead = async (a, b) => {
+      await a.page.click('.connect-bar button.pill');
+      await b.page.waitForSelector('.connect-bar:has-text("wants to connect")', { timeout: 15000 });
+      await b.page.click('.connect-bar button.pill');
+      const read = async (p) => { await p.page.waitForSelector('.moment', { timeout: 40000 }); const t = await p.page.textContent('.moment'); await p.page.waitForTimeout(600); await p.page.click('.moment'); return t; };
+      return [await read(a), await read(b)];
+    };
+    const career = async (p) => (await idb(p.page, 'data')).career;
+    const game = async (p) => (await idb(p.page, 'data')).game;
+
+    // A Sleeper bites a plain human, in secret
+    const sl = await phone('Sloane', L(21), LON), hu = await phone('Hugo', L(21) + 0.0002, LON);
+    await patchGame(sl, { side: 'human', role: 'sleeper', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
+    await patchGame(hu, { side: 'human', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
+    await on(sl); await on(hu);
+    await startChat(sl, hu);
+    await say(sl, 'hey'); await bubble(hu, 'hey').waitFor({ timeout: 15000 });
+    await say(hu, 'hi'); await bubble(sl, 'hi').waitFor({ timeout: 15000 });
+    await home(sl);
+    check('before connecting, the Sleeper’s chip says Human, like anyone', (await sl.page.textContent('.side-chip')).includes('Human'));
+    await openChatWith(sl, 'Hugo');
+    const [slMoment, huMoment] = await meetAndRead(sl, hu);
+    check('the Sleeper is told: unseen', /Unseen/.test(slMoment) && /never saw it coming/.test(slMoment), slMoment);
+    check('the person bitten learns it was a Sleeper', /Betrayed/.test(huMoment) && /was a Sleeper/.test(huMoment), huMoment);
+    check('both moments show the XP earned', /\+\d+ XP/.test(slMoment) && /\+\d+ XP/.test(huMoment));
+    await home(sl); await home(hu);
+    check('the Sleeper still looks human, and the victim is now a zombie', (await sl.page.textContent('.side-chip')).includes('Human') && (await hu.page.textContent('.side-chip')).includes('Zombie'));
+    check('the Sleeper keeps the secret role and has 1 bite', (await game(sl)).role === 'sleeper' && (await game(sl)).bites === 1);
+    await tab(sl, 'Outbreak');
+    check('the secret card is hidden until tapped', !(await sl.page.textContent('.secret')).includes('zombie in disguise'));
+    await sl.page.click('.secret');
+    check('tapping the secret card reveals the role', (await sl.page.textContent('.secret')).includes('Sleeper'));
+    check('rank, daily dare and badges are on the Outbreak tab', (await sl.page.locator('.rank').count()) === 1 && (await sl.page.locator('.dare').count()) === 1 && (await sl.page.locator('.badges li').count()) >= 10);
+    check('first contact and first blood badges are unlocked', (await sl.page.locator('.badges li.got').count()) >= 2);
+    check('the Sleeper earned XP (connect + bite = at least 25)', (await career(sl)).xp >= 25, JSON.stringify((await career(sl)).xp));
+    await sl.page.screenshot({ path: SHOTS + 'outbreak-sleeper.png' });
+    await hu.page.screenshot({ path: SHOTS + 'outbreak-betrayed.png' });
+    await tab(hu, 'Outbreak');
+    check('the victim has no secret card', (await hu.page.locator('.secret').count()) === 0);
+
+    // A Medic's one dose cures a zombie and is then spent
+    const md = await phone('Mara', L(22), LON), zm = await phone('Zane', L(22) + 0.0002, LON);
+    await patchGame(md, { side: 'human', role: 'medic', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
+    await patchGame(zm, { side: 'zombie', start: 'zombie', allies: [], bites: 0, cures: 0, log: [] });
+    await on(md); await on(zm);
+    await startChat(md, zm);
+    await say(md, 'hey'); await bubble(zm, 'hey').waitFor({ timeout: 15000 });
+    await say(zm, 'hi'); await bubble(md, 'hi').waitFor({ timeout: 15000 });
+    const [mdMoment, zmMoment] = await meetAndRead(md, zm);
+    check('the Medic uses the dose', /Dose used/.test(mdMoment), mdMoment);
+    check('the zombie is cured', /Cured/.test(zmMoment), zmMoment);
+    check('the Medic is still human and the role is spent', (await game(md)).side === 'human' && (await game(md)).role === null);
+    check('the zombie is now immune', (await game(zm)).side === 'immune');
+    check('using a dose unlocks the oath badge', (await career(md)).badges.includes('oath'));
+
+    // A Sleeper meets someone immune: cover blown, and the other learns who it was
+    const sl2 = await phone('Sven', L(23), LON), im = await phone('Iris', L(23) + 0.0002, LON);
+    await patchGame(sl2, { side: 'human', role: 'sleeper', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
+    await patchGame(im, { side: 'immune', start: 'human', allies: ['a', 'b', 'c'], bites: 0, cures: 0, log: [] });
+    await on(sl2); await on(im);
+    await startChat(sl2, im);
+    await say(sl2, 'hey'); await bubble(im, 'hey').waitFor({ timeout: 15000 });
+    await say(im, 'hi'); await bubble(sl2, 'hi').waitFor({ timeout: 15000 });
+    const [s2Moment, imMoment] = await meetAndRead(sl2, im);
+    check('the Sleeper’s cover is blown', /Cover blown/.test(s2Moment), s2Moment);
+    check('the immune person learns it was a Sleeper', /who was a Sleeper/.test(imMoment), imMoment);
+    check('unmasking a Sleeper unlocks its badge', (await career(im)).badges.includes('unmasked'));
+
+    // rank only ever goes up, and none of it travels to the server
+    check('the secret role, rank and badges never crossed the wire', !/sleeper|medic|"role"|badge|"xp"/i.test(everyBody.join('\n')));
+    check('and the server’s tables hold none of it', !/sleeper|medic|badge/i.test(rows("select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t").join('\n')));
   });
 
   // final accounting

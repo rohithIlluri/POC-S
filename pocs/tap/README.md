@@ -32,6 +32,24 @@ zombie (acid lime) or immune (cyan), and your side colours the whole app.
 It starts over every Monday, and one phone in ten starts the week as a
 zombie.
 
+**Secret roles** make it a game of who you can trust. They are handed out by a
+hash of the week and the phone, so nobody picks and nobody can tell:
+- A **Sleeper** (about 7% of phones) is a zombie that looks human to everyone.
+  It bites in secret. Only the person it bites finds out, and only an immune
+  person or a Medic can cure and expose it.
+- A **Medic** (about 7%) has one dose: the first zombie or Sleeper they connect
+  with is cured and the Medic is safe from that bite. Then they are an ordinary
+  human.
+
+**Progression** is what makes you come back, and it survives the weekly reset:
+- XP and a **rank**: Rookie, Drifter, Scout, Ranger, Hunter, Legend.
+- A **daily dare** (one a day, always doable on your current side) and a
+  **streak** of days you finished it.
+- **Badges**, with the locked ones showing only a hint.
+
+All of it is worked out on the phone, from the same rules on both sides.
+Nothing about it reaches the server (the end-to-end suite checks).
+
 ## Nothing stored
 
 Everything lives on the phone, in the browser's IndexedDB:
@@ -39,7 +57,7 @@ Everything lives on the phone, in the browser's IndexedDB:
 - the name
 - chats and People
 - blocks
-- the Outbreak side
+- the Outbreak side, secret role, rank, streak and badges
 
 The server is a switchboard and only ever holds short-lived rows:
 
