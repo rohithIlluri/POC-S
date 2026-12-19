@@ -43,6 +43,10 @@ func (t *memTx) PresenceNear(minLat, maxLat, minLon, maxLon float64, since time.
 	return out
 }
 
+func (t *memTx) CountPresenceNear(minLat, maxLat, minLon, maxLon float64, since time.Time) int {
+	return len(t.PresenceNear(minLat, maxLat, minLon, maxLon, since))
+}
+
 func (t *memTx) PutMail(m Mail) {
 	t.nextMail++
 	m.ID = t.nextMail

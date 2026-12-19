@@ -241,6 +241,7 @@ async function radarTick() {
     if (S.radar.on) {
       S.radar.people = people;
       S.radar.more = res.more || 0;
+      S.radar.around = res.around || 0;
       S.radar.status = 'on';
     }
     S.hidden = false;
@@ -249,7 +250,7 @@ async function radarTick() {
   } finally {
     radarBusy = false;
   }
-  const sig = S.radar.status + JSON.stringify(S.radar.people.map((p) => [p.device, p.name, p.near])) + S.radar.more;
+  const sig = S.radar.status + JSON.stringify(S.radar.people.map((p) => [p.device, p.name, p.near])) + S.radar.more + '/' + S.radar.around;
   if (sig !== S.radar.sig) { S.radar.sig = sig; render(); }
 }
 
@@ -306,6 +307,10 @@ async function receive(m, acks) {
   // Their messages can overtake their accept. Don't acknowledge them yet: they
   // are resent, and by then the accept has arrived.
   if (p?.state === 'asked' && !['hi', 'accept', 'decline', 'leave'].includes(msg.t)) return false;
+  // Someone we removed (or never connected with) can't put messages on our
+  // phone. They aren't acknowledged either, so the sender never sees a false
+  // "Delivered" for something we'll never read.
+  if (!talking(p) && ['msg', 'voice', 'photo'].includes(msg.t) && p?.state !== 'asked') return false;
   if (typeof msg.id === 'string') {
     // Ack everything, even what we drop or already have, so they stop resending.
     if (!acks.has(m.from)) acks.set(m.from, { device: m.from, boxKey: p?.boxKey || box, ids: [] });
@@ -961,7 +966,11 @@ function radarScreen() {
   return [
     h('div', { class: 'radar live' }, h('div', { class: 'ring' }), sweep(), h('div', { class: 'radar-dot' }), blips),
     h('p', { class: 'radar-count' }, headline),
-    h('p', { class: 'radar-hint' }, count ? 'Tap someone to connect.' : r.status === 'on' ? 'Leave this open. People appear as they open Tap around you.' : ''),
+    h('p', { class: 'radar-hint' }, count ? 'Tap someone to connect.' : r.status !== 'on' ? ''
+      : r.around ? `${r.around}${r.around >= 10 ? '+' : ''} ${r.around === 1 ? 'person has' : 'people have'} Tap open within 2 km. Leave this open: people appear as they come near.`
+        : 'You’re the first one around here. Tap works when people near you have it open.'),
+    !count && r.status === 'on' ? h('div', { class: 'center' }, h('button', { class: 'pill hot', onclick: invite }, 'Invite people nearby')) : null,
+    safetyTip(),
     r.more ? h('p', { class: 'radar-more' }, `+${r.more} more nearby. Showing the closest ${count}.`) : null,
     incomingSection(),
     listed.length ? h('div', { class: 'list' }, listed.map((person) => {
@@ -972,6 +981,33 @@ function radarScreen() {
     })) : null,
     h('div', { class: 'center' }, h('button', { class: 'link', onclick: () => stopRadar() }, 'Turn off radar')),
   ];
+}
+
+// invite shares a link to Tap. Tap only works with people around you, so the
+// best moment is in person: everyone opens it at once.
+async function invite() {
+  const url = location.origin + '/';
+  const text = 'I’m on Tap. Open it and we’ll find each other nearby.';
+  try {
+    if (navigator.share) { await navigator.share({ title: 'Tap', text, url }); return; }
+    await navigator.clipboard.writeText(`${text} ${url}`);
+    toast('Link copied. Send it to someone nearby.');
+  } catch (e) {
+    if (e?.name !== 'AbortError') toast(url);
+  }
+}
+
+// A one-time note on meeting people from the radar in person.
+function safetyTip() {
+  if (localStorage.getItem('tap.safety') === 'seen') return null;
+  const done = () => { localStorage.setItem('tap.safety', 'seen'); render(); };
+  return h('div', { class: 'tip', role: 'note' },
+    h('p', { class: 'tip-title' }, 'Meeting someone from Tap?'),
+    h('ul', {},
+      h('li', {}, 'Meet where other people are, and tell a friend.'),
+      h('li', {}, 'You don’t owe anyone a reply. Decline or remove anytime.'),
+      h('li', {}, 'Report and block anyone who makes you uneasy.')),
+    h('button', { class: 'link', onclick: done }, 'Got it'));
 }
 
 function incomingSection() {
@@ -1012,7 +1048,8 @@ function chatsScreen() {
     return [h('h2', { class: 'page-title' }, 'Chats'), h('div', { class: 'empty' },
       h('p', { class: 'empty-title' }, 'No chats yet'),
       h('p', { class: 'sub' }, 'Turn on the radar and connect with someone nearby.'),
-      h('button', { class: 'pill', onclick: () => { S.tab = 'radar'; if (!S.radar.on) startRadar(); else render(); } }, 'Open radar'))];
+      h('button', { class: 'pill', onclick: () => { S.tab = 'radar'; if (!S.radar.on) startRadar(); else render(); } }, 'Open radar'),
+      h('button', { class: 'link', onclick: invite }, 'Invite a friend'))];
   }
   return [
     h('h2', { class: 'page-title' }, 'Chats'),
@@ -1276,6 +1313,11 @@ function youScreen() {
           toast('Saved');
         },
       }, nameInput, h('button', { type: 'submit', class: 'pill' }, 'Save')),
+      h('div', { class: 'section' }, 'Safety'),
+      h('div', { class: 'card' },
+        h('p', {}, h('b', {}, 'Meet where other people are,'), ' and tell a friend where you’re going.'),
+        h('p', {}, h('b', {}, 'Nobody can message you until you accept,'), ' and you can remove, report or block anyone at any time. Blocked people aren’t told.'),
+        h('p', {}, h('b', {}, 'Others never see your exact spot:'), ' only “right here” or “nearby”.')),
       h('div', { class: 'section' }, 'Privacy'),
       h('div', { class: 'card' },
         h('p', {}, h('b', {}, 'Your photo is only for people you connect with.'), ' It’s cut small on this phone and sent sealed. Strangers on the radar see only your initial.'),

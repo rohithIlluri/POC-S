@@ -47,6 +47,8 @@ type Tx interface {
 	DeletePresence(device string)
 	// PresenceNear lists presence updated since since inside a lat/lon box.
 	PresenceNear(minLat, maxLat, minLon, maxLon float64, since time.Time) []Presence
+	// CountPresenceNear counts the same rows without reading them.
+	CountPresenceNear(minLat, maxLat, minLon, maxLon float64, since time.Time) int
 
 	PutMail(Mail)
 	// TakeMail returns the undelivered mail for a device, oldest first, and

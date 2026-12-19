@@ -12,7 +12,9 @@ Live: https://poc-s-dusky.vercel.app
 2. **Turn on the radar.** People within about 100 m who have Tap open appear
    as blips: closer in for "Right here", further out for "Nearby". In a
    crowd you see the nearest 30, and a count of the rest. They see your
-   first name and initial. Nothing else, never your photo.
+   first name and initial. Nothing else, never your photo. If nobody is in
+   range, it says how many people have Tap open within 2 km (only a number)
+   and offers a link to invite people nearby.
 3. **Connect.** Tap a blip (or the list) to send a connect request. They can
    accept or decline. Nobody can message you until you accept.
 4. **Chat.** Once accepted you're connected: they're in your People, and you
@@ -115,7 +117,7 @@ Every `/v1` request is signed as described above, and responses are
 
 | Request | Body | Answer |
 |---|---|---|
-| `POST /v1/radar` | `{ name, geohash, box_key, bind }` | `{ people: [{ device, name, sign_key, box_key, bind, near }], more }`: the nearest 30, closest first; `more` counts the rest |
+| `POST /v1/radar` | `{ name, geohash, box_key, bind }` | `{ people: [{ device, name, sign_key, box_key, bind, near }], more }`: the nearest 30, closest first; `more` counts the rest; `around` is how many others have Tap open within 2 km (a number only, rounded down to tens above 10) |
 | `DELETE /v1/radar` | | turns your radar off now |
 | `POST /v1/send` | `{ to, payload }` (≤ 96 KB, sealed; room for a 30-second voice clip) | `{}`; 60 a minute |
 | `POST /v1/inbox` | | `{ mail: [{ from, from_key, payload, at }] }`, each delivered once |
@@ -128,15 +130,12 @@ phone acks it. Repeats are ignored by message id. Under your last message
 you see Sending…, Sent, or Delivered.
 
 Inside a sealed payload, phones exchange these messages:
-- `hi`
-- `accept`
-- `decline`
-- `msg`
-- `connect` (carrying the side you had when you pressed it)
-- `connected` (the answer to a `connect` that arrives after you've
-  already connected)
+- `hi`: a connect request, carrying your side and role
+- `accept` (also carrying side and role) and `decline`
+- `leave`: takes a request back
+- `msg`, `voice`, `photo`: only between connected people; anything else
+  is not acked, so the sender never sees a false "Delivered"
 - `ack`
-- `leave`
 
 ## Run it
 
@@ -186,3 +185,8 @@ One command runs them all:
 
 CI runs all four on every change to Tap (`.github/workflows/ci-tap.yml`).
 See `e2e/README.md` for the browser suite.
+
+## Audit
+
+See [AUDIT.md](AUDIT.md) for the latest end-to-end and product-fit audit:
+what was fixed, open risks before a public launch, and the roadmap.
