@@ -692,7 +692,7 @@ function ask(title, body, label, onYes) {
 }
 
 function report(p) {
-  ask(`Report ${p.name}?`, 'They’ll be blocked on this phone. If a few people report them, they’re off the radar for a day.', 'Report and block', () => doReport(p));
+  ask(`Report ${p.name}?`, `They’ll be blocked on this phone. If a few people report them, they’re off the radar for a day. Something serious? Take screenshots and email ${CONTACT}. In danger, call 911.`, 'Report and block', () => doReport(p));
 }
 
 function doReport(p) {
@@ -856,6 +856,9 @@ function render() {
 }
 
 let draft = { name: '', adult: false };
+const CONTACT = 'rohith.illuri@gmail.com';
+const page = (href, text) => h('a', { href, target: '_blank', rel: 'noopener' }, text);
+
 function onboarding() {
   const go = h('button', { class: 'go', type: 'submit', disabled: !(draft.name.trim() && draft.adult) }, 'Start');
   const update = () => { go.disabled = !(draft.name.trim() && draft.adult); };
@@ -880,9 +883,9 @@ function onboarding() {
   h('h1', { class: 'wordmark' }, 'Tap'),
   h('p', { class: 'lede' }, 'See who’s around you right now.', h('br'), 'Send a connect request. If they accept, you chat.'),
   h('input', { class: 'text', id: 'name', value: draft.name, placeholder: 'Your first name', maxlength: MAX_NAME, autocomplete: 'given-name', 'aria-label': 'Your first name', oninput: (e) => { draft.name = e.target.value; update(); } }),
-  h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'adult', checked: draft.adult, onchange: (e) => { draft.adult = e.target.checked; update(); } }), h('span', {}, 'I’m 18 or older')),
+  h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'adult', checked: draft.adult, onchange: (e) => { draft.adult = e.target.checked; update(); } }), h('span', {}, 'I’m 18 or older and agree to the ', page('terms.html', 'Terms'), ' and ', page('rules.html', 'Community rules'))),
   go,
-  h('p', { class: 'fine' }, 'No account. No phone number.', h('br'), 'Your chats stay on this phone. We keep nothing.'));
+  h('p', { class: 'fine' }, 'No account. No phone number.', h('br'), 'Your chats stay on this phone. We keep nothing.', h('br'), page('privacy.html', 'Privacy policy'), ' · ', page('safety.html', 'Safety')));
   return [h('div', { class: 'screen' }, form)];
 }
 
@@ -1007,7 +1010,7 @@ function safetyTip() {
       h('li', {}, 'Meet where other people are, and tell a friend.'),
       h('li', {}, 'You don’t owe anyone a reply. Decline or remove anytime.'),
       h('li', {}, 'Report and block anyone who makes you uneasy.')),
-    h('button', { class: 'link', onclick: done }, 'Got it'));
+    h('div', { class: 'tip-foot' }, page('safety.html', 'More safety tips'), h('button', { class: 'link', onclick: done }, 'Got it')));
 }
 
 function incomingSection() {
@@ -1328,6 +1331,13 @@ function youScreen() {
         h('button', { onclick: download }, 'Download my data'),
         S.blocks.length ? h('button', { onclick: () => { S.blocks = []; changed(); toast('Unblocked everyone'); } }, `Unblock ${S.blocks.length} ${S.blocks.length === 1 ? 'person' : 'people'}`) : null,
         h('button', { class: 'danger', onclick: deleteEverything }, 'Delete everything')),
+      h('div', { class: 'section' }, 'About'),
+      h('div', { class: 'card list-card' },
+        page('safety.html', 'Safety tips and help'),
+        page('rules.html', 'Community rules'),
+        page('terms.html', 'Terms of use'),
+        page('privacy.html', 'Privacy policy'),
+        h('a', { href: `mailto:${CONTACT}?subject=Tap` }, `Contact: ${CONTACT}`)),
       h('p', { class: 'fine' }, `Phone ID ${S.me.device.slice(0, 8)}`)),
   ];
 }
