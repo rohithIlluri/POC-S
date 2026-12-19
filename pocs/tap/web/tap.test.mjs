@@ -90,3 +90,42 @@ test('three allies make a human immune; immune cures zombies', () => {
   assert.equal(z.game.side, 'zombie');
   assert.equal(z.kind, 'bitten');
 });
+
+// ---- Outbreak: properties that must hold for any play ----
+
+const SIDES_ALL = ['human', 'zombie', 'immune'];
+
+test('rules are the same on both phones: a bite is never one-sided, a cure never one-sided', () => {
+  for (const a of SIDES_ALL) for (const b of SIDES_ALL) {
+    const x = outcome(a, b), y = outcome(b, a);
+    if (x.kind === 'bitten') assert.equal(y.kind, 'bite', `${a}/${b}`);
+    if (x.kind === 'bite') assert.equal(y.kind, 'bitten', `${a}/${b}`);
+    if (x.kind === 'cured') assert.equal(y.kind, 'cure', `${a}/${b}`);
+    if (x.kind === 'cure') assert.equal(y.kind, 'cured', `${a}/${b}`);
+  }
+});
+
+test('nobody ever loses immunity, and only a bite makes a zombie', () => {
+  for (const b of SIDES_ALL) {
+    assert.equal(outcome('immune', b).side, 'immune');
+    if (outcome('human', b).side === 'zombie') assert.equal(b, 'zombie');
+  }
+});
+
+test('a random week of connections keeps the game consistent', () => {
+  let seed = 12345;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  for (let run = 0; run < 200; run++) {
+    let g = freshGame('2026-W50', SIDES_ALL[Math.floor(rnd() * 3)]);
+    for (let i = 0; i < 60; i++) {
+      const them = { device: `d${Math.floor(rnd() * 12)}`, name: 'X', side: SIDES_ALL[Math.floor(rnd() * 3)] };
+      const before = g;
+      g = meet(g, g.side, them).game;
+      assert.ok(SIDES_ALL.includes(g.side));
+      assert.ok(g.allies.length === new Set(g.allies).size, 'an ally counts once');
+      assert.ok(g.log.length <= 50);
+      if (before.side === 'immune') assert.equal(g.side, 'immune');
+      assert.ok(g.bites >= before.bites && g.cures >= before.cures, 'counts never go down');
+    }
+  }
+});

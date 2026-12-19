@@ -148,12 +148,20 @@ web                      the app: app.js (screens), crypto.js, game.js, geo.js, 
 
 ## Tests
 
+One command runs them all:
+
 ```sh
-go test -race ./...                                   # in-memory
-TAP_TEST_PG=postgres://… go test -race -count=1 ./... # and Postgres
-node --test web/tap.test.mjs                          # keys, sealing, geohash, Outbreak
+./test.sh          # fast, about 20 s: gofmt, vet, Go tests (race detector), phone-side tests
+./test.sh pg       # + the Go tests on Postgres        (set TAP_TEST_PG)
+./test.sh all      # + the browser suite, about 5 min  (also set TAP_E2E_PG)
 ```
 
-`e2e/run.sh` plays every scenario in real browsers against two servers
-sharing Postgres and checks the database after each step. See
-`e2e/README.md`.
+| Layer | What it proves | Where |
+| --- | --- | --- |
+| Store contract | memory and Postgres behave the same; mail is emptied on delivery; concurrent senders and pollers deliver every envelope exactly once; eight instances can migrate at once | `backend/internal/store` |
+| Switchboard | signed requests, radar, mail, rate limits, reports, security headers, ETags, a retried transaction never repeats mail | `backend/internal/relay` |
+| Phone | keys, sealing, signing, geohash, and Outbreak rules, including properties that must hold across thousands of random connections | `web/tap.test.mjs` |
+| End to end | everything above in real browsers against two servers and one Postgres, with a look inside the database after every step | `e2e/` |
+
+CI runs all four on every change to Tap (`.github/workflows/ci-tap.yml`).
+See `e2e/README.md` for the browser suite.
