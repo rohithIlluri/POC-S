@@ -379,3 +379,30 @@ func TestARetriedInboxDoesNotRepeatMail(t *testing.T) {
 		t.Fatalf("one letter was waiting; the reply has %d", len(got))
 	}
 }
+
+// A crowd in one place: nobody is cut off, and nobody sees themselves.
+func TestRadarShowsEveryoneInACrowd(t *testing.T) {
+	ts := newServer(t, &clock{}, nil)
+	const crowd = 150
+	phones := make([]*phone, crowd)
+	for i := range phones {
+		phones[i] = newPhone(t, ts, fmt.Sprintf("P%d", i))
+		phones[i].radar("9yzgez3k")
+	}
+	start := time.Now()
+	slowest := time.Duration(0)
+	for _, p := range phones {
+		t0 := time.Now()
+		got := p.radar("9yzgez3k")
+		if d := time.Since(t0); d > slowest {
+			slowest = d
+		}
+		if len(got) != crowd-1 {
+			t.Fatalf("%s sees %d of %d others", p.name, len(got), crowd-1)
+		}
+		if find(got, p) != nil {
+			t.Fatalf("%s sees themselves", p.name)
+		}
+	}
+	t.Logf("%d phones in one cell: every radar lists the other %d; %d polls took %v (slowest %v)", crowd, crowd-1, crowd, time.Since(start).Round(time.Millisecond), slowest.Round(time.Millisecond))
+}
