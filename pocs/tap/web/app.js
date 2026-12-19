@@ -1,5 +1,5 @@
-// Tap: see who's around you right now, say hi, chat, and if you both press
-// Connect, keep each other.
+// Tap: see who's around you right now and send a connect request. If they
+// accept, you're connected and can chat.
 //
 // Everything lives on this phone: your keys, your name, your chats, your
 // people and your Outbreak side, in IndexedDB. The server is a switchboard.
@@ -22,7 +22,6 @@ const REQUEST_MS = 10000;
 const ASK_EXPIRES_MS = 10 * 60 * 1000; // the server drops undelivered mail after 10 minutes
 const MAX_TEXT = 500;
 const MAX_NAME = 40;
-const LINK = /(https?:\/\/|www\.|\b[a-z0-9-]+\.(com|net|org|io|co|me|app|ly|gg)\b)/i;
 const ICEBREAKERS = ['Hey 👋', 'What brings you here?', 'Grab a coffee?'];
 // Phones sleep, and the server keeps mail for only 10 minutes, so anything
 // that matters is resent until the other phone says it arrived.
@@ -69,10 +68,11 @@ const S = {
   game: null,
   career: null, // XP, streak, daily dare, badges: what stays when the week starts over
   peek: false, // the secret role card is showing
+  menu: false, // the chat's ··· menu is open (kept across redraws)
   tab: 'radar',
   chat: null, // the device whose chat is open
   you: false, // the You screen is open
-  radar: { on: false, status: 'off', people: [], gh: '', watch: null, timer: null, sig: '' },
+  radar: { on: false, status: 'off', people: [], more: 0, gh: '', watch: null, timer: null, sig: '' },
   toast: '',
   moment: null, // a full-screen Outbreak moment after connecting
   hidden: false, // reported by several people: off the radar for a day
@@ -217,7 +217,7 @@ function stopRadar(tellServer = true) {
   const r = S.radar;
   if (r.watch !== null) navigator.geolocation.clearWatch(r.watch);
   clearInterval(r.timer);
-  Object.assign(r, { on: false, status: 'off', people: [], gh: '', watch: null, timer: null, sig: '' });
+  Object.assign(r, { on: false, status: 'off', people: [], more: 0, gh: '', watch: null, timer: null, sig: '' });
   if (tellServer) {
     localStorage.removeItem('tap.radar');
     api('DELETE', '/v1/radar').catch(() => {});
@@ -237,6 +237,7 @@ async function radarTick() {
     }
     if (S.radar.on) {
       S.radar.people = people;
+      S.radar.more = res.more || 0;
       S.radar.status = 'on';
     }
     S.hidden = false;
@@ -245,7 +246,7 @@ async function radarTick() {
   } finally {
     radarBusy = false;
   }
-  const sig = S.radar.status + JSON.stringify(S.radar.people.map((p) => [p.device, p.name, p.near]));
+  const sig = S.radar.status + JSON.stringify(S.radar.people.map((p) => [p.device, p.name, p.near])) + S.radar.more;
   if (sig !== S.radar.sig) { S.radar.sig = sig; render(); }
 }
 
@@ -287,7 +288,8 @@ function inboxLoop(gen = ++loopGen) {
   });
 }
 
-const talking = (p) => !!p && (p.state === 'chat' || p.state === 'connected');
+// Chat opens only once the other person has accepted.
+const talking = (p) => !!p && p.state === 'connected';
 
 async function receive(m, acks) {
   if (S.blocks.includes(m.from)) return false;
@@ -298,6 +300,9 @@ async function receive(m, acks) {
   const now = Date.now();
 
   if (msg.t === 'ack') return gotAck(p, msg.ids);
+  // Their messages can overtake their accept. Don't acknowledge them yet: they
+  // are resent, and by then the accept has arrived.
+  if (p?.state === 'asked' && !['hi', 'accept', 'decline', 'leave'].includes(msg.t)) return false;
   if (typeof msg.id === 'string') {
     // Ack everything, even what we drop or already have, so they stop resending.
     if (!acks.has(m.from)) acks.set(m.from, { device: m.from, boxKey: p?.boxKey || box, ids: [] });
@@ -323,42 +328,34 @@ function gotAck(p, ids) {
   return any;
 }
 
-// They're already talking to us, so the yes they sent got lost.
-function impliedYes(p) {
-  if (p?.state !== 'asked') return;
-  p.state = 'chat';
-  p.msgs.push(sys(`${p.name} said yes.`));
-}
-
 async function handle(p, m, msg, box, now) {
-  if (msg.t === 'msg' || msg.t === 'connect') impliedYes(p);
   switch (msg.t) {
-    case 'hi':
-      if (p?.state === 'asked') { // we both said hi
-        p.state = 'chat';
-        p.msgs.push(sys(`You and ${p.name} both said hi.`));
-        if (!S.chat) { S.chat = p.device; S.you = false; }
-        buzz();
-      } else if (!talking(p)) {
+    case 'hi': // a connect request
+      if (p?.state === 'asked') { // we asked each other at once: that's a yes both ways
+        p.theirConnect = SIDES.includes(msg.side) ? msg.side : 'human';
+        p.theirRole = roleOf(p.theirConnect, msg.role);
+        await finishConnect(p);
+      } else if (!p) {
+        const side = SIDES.includes(msg.side) ? msg.side : 'human';
         p = S.peers[m.from] = newPeer(m.from, cleanName(msg.name), m.from_key, box, 'incoming');
-        notify(`${p.name} said hi`, 'Open Tap to chat.', p.device);
+        p.theirConnect = side;
+        p.theirRole = roleOf(side, msg.role);
+        notify(`${p.name} wants to connect`, 'Open Tap to accept or decline.', p.device);
         buzz();
       } else {
-        return false;
+        return false; // already incoming or connected
       }
       break;
     case 'accept':
       if (p?.state !== 'asked') return false;
-      p.state = 'chat';
-      p.msgs.push(sys(`${p.name} said yes. Say something.`));
-      if (!S.chat) { S.chat = p.device; S.you = false; }
-      notify(`${p.name} said yes`, 'Say something.', p.device);
-      buzz();
+      p.theirConnect = SIDES.includes(msg.side) ? msg.side : 'human';
+      p.theirRole = roleOf(p.theirConnect, msg.role);
+      await finishConnect(p);
       break;
     case 'decline':
       if (p?.state !== 'asked') return false;
       delete S.peers[m.from];
-      toast(`${p.name} can’t chat right now.`);
+      toast(`${p.name} didn’t accept.`);
       return true;
     case 'msg': {
       if (!talking(p) || typeof msg.text !== 'string') return false;
@@ -370,38 +367,10 @@ async function handle(p, m, msg, box, now) {
       if (S.chat !== p.device || document.hidden) buzz();
       break;
     }
-    case 'connect':
-      if (p?.state === 'connected') {
-        // We're connected but they're still waiting: our Connect never reached them.
-        sendReliably(p, { t: 'connected', side: p.myConnect || S.game.side, role: p.myRole || null }).catch(() => {});
-        return true;
-      }
-      if (p?.state !== 'chat') return false;
-      if (!p.theirConnect && !p.myConnect) {
-        p.msgs.push(sys(`${p.name} wants to connect.`));
-        notify(`${p.name} wants to connect`, 'Press Connect to keep each other.', p.device);
-      }
-      p.theirConnect = SIDES.includes(msg.side) ? msg.side : 'human';
-      p.theirRole = roleOf(p.theirConnect, msg.role);
-      await maybeConnected(p);
-      break;
-    case 'connected': // the answer to a Connect that arrived after they'd connected
-      if (p?.state !== 'chat' || !p.myConnect) return false;
-      p.theirConnect = SIDES.includes(msg.side) ? msg.side : 'human';
-      p.theirRole = roleOf(p.theirConnect, msg.role);
-      await maybeConnected(p);
-      break;
-    case 'leave':
+    case 'leave': // they took their request back
       if (!p || p.state === 'connected') return false;
-      if (p.state === 'chat') {
-        p.state = 'ended';
-        p.out = [];
-        p.msgs.push(sys(`${p.name} left.`));
-      } else {
-        delete S.peers[m.from];
-        return true;
-      }
-      break;
+      delete S.peers[m.from];
+      return true;
     default:
       return false;
   }
@@ -429,7 +398,7 @@ function expireAsks() {
 // ---- what you can do ----
 
 // earn records something small that happened (the big one, connecting, is in
-// maybeConnected) and tells the person if it finished their dare.
+// finishConnect) and tells the person if it finished their dare.
 async function earn(ev) {
   await refreshWeek();
   const rec = record(S.career, ev);
@@ -439,13 +408,18 @@ async function earn(ev) {
   changed();
 }
 
-async function sayHi(person) {
+// connectTo sends a connect request. It carries my side and role as they are
+// now, so both phones work out the same Outbreak result when it's accepted.
+async function connectTo(person) {
   askToNotify();
+  await refreshWeek();
   const p = newPeer(person.device, person.name, person.sign_key, person.box_key, 'asked');
+  p.myConnect = S.game.side;
+  p.myRole = S.game.role || null;
   S.peers[p.device] = p;
   changed();
   try {
-    await sendReliably(p, { t: 'hi', name: S.me.name });
+    await sendReliably(p, { t: 'hi', name: S.me.name, side: p.myConnect, role: p.myRole });
     await earn({ type: 'hi' });
   } catch (e) {
     delete S.peers[p.device];
@@ -456,11 +430,13 @@ async function sayHi(person) {
 
 async function accept(p) {
   askToNotify();
-  p.state = 'chat';
-  p.at = Date.now();
-  p.msgs.push(sys(`You’re chatting with ${p.name}. Be kind.`));
+  await refreshWeek();
+  p.myConnect = S.game.side;
+  p.myRole = S.game.role || null;
   openChat(p);
-  try { await sendReliably(p, { t: 'accept', name: S.me.name }); } catch (e) { toast(problem(e)); }
+  const sent = sendReliably(p, { t: 'accept', name: S.me.name, side: p.myConnect, role: p.myRole });
+  await finishConnect(p);
+  try { await sent; } catch (e) { toast(problem(e)); }
   changed();
 }
 
@@ -473,10 +449,6 @@ function decline(p) {
 async function say(p, text) {
   text = text.trim().slice(0, MAX_TEXT);
   if (!text) return true;
-  if (p.state !== 'connected' && LINK.test(text)) {
-    toast('Links can be shared once you’re connected.');
-    return false;
-  }
   const msg = { t: 'msg', text };
   const mine = { mine: true, text, at: Date.now() };
   p.msgs.push(mine);
@@ -509,26 +481,11 @@ async function refreshWeek() {
 
 const roleOf = (side, role) => (side === 'human' && ROLES.includes(role) ? role : null);
 
-async function pressConnect(p) {
-  await refreshWeek();
-  p.myConnect = S.game.side;
-  p.myRole = S.game.role || null;
-  changed();
-  try {
-    await sendReliably(p, { t: 'connect', side: p.myConnect, role: p.myRole });
-  } catch (e) {
-    p.myConnect = null;
-    p.myRole = null;
-    toast(problem(e));
-    changed();
-    return;
-  }
-  await maybeConnected(p);
-  changed();
-}
-
-async function maybeConnected(p) {
-  if (p.state !== 'chat' || !p.myConnect || !p.theirConnect) return;
+// finishConnect runs on both phones once a request is accepted: the two are
+// connected, and the Outbreak rules are applied to both sides as they were when
+// each of us sent our request or accept.
+async function finishConnect(p) {
+  if (p.state === 'connected') return;
   p.state = 'connected';
   p.met = Date.now();
   await refreshWeek();
@@ -537,6 +494,7 @@ async function maybeConnected(p) {
   const rec = record(S.career, { type: 'meet', kind: r.kind, exposed: r.exposed, spent: r.spent, myRole: r.myRole });
   S.career = rec.career;
   p.msgs.push(sys(`You’re connected. ${r.text}`));
+  if (!S.chat) { S.chat = p.device; S.you = false; }
   const moment = {
     kind: r.kind, text: r.text, name: p.name, side: S.game.side, allies: S.game.allies.length,
     exposed: r.exposed, spent: r.spent, myRole: r.myRole,
@@ -745,11 +703,11 @@ function onboarding() {
   },
   h('div', { class: 'radar mini' }, sweep(), h('div', { class: 'radar-dot' })),
   h('h1', { class: 'wordmark' }, 'Tap'),
-  h('p', { class: 'lede' }, 'See who’s around you right now.', h('br'), 'Say hi. If you both like it, connect.'),
+  h('p', { class: 'lede' }, 'See who’s around you right now.', h('br'), 'Send a connect request. If they accept, you chat.'),
   h('input', { class: 'text', id: 'name', value: draft.name, placeholder: 'Your first name', maxlength: MAX_NAME, autocomplete: 'given-name', 'aria-label': 'Your first name', oninput: (e) => { draft.name = e.target.value; update(); } }),
   h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'adult', checked: draft.adult, onchange: (e) => { draft.adult = e.target.checked; update(); } }), h('span', {}, 'I’m 18 or older')),
   go,
-  h('p', { class: 'fine' }, 'No account. No photo. No phone number.', h('br'), 'Your chats stay on this phone. We keep nothing.'));
+  h('p', { class: 'fine' }, 'No account. No phone number.', h('br'), 'Your chats stay on this phone. We keep nothing.'));
   return [h('div', { class: 'screen' }, form)];
 }
 
@@ -784,10 +742,10 @@ function personRow(person, meta, cls, ...actions) {
 
 function actionFor(person) {
   const p = S.peers[person.device];
-  if (p?.state === 'incoming') return { label: 'Chat', go: () => accept(p), hot: true };
+  if (p?.state === 'incoming') return { label: 'Accept', go: () => accept(p), hot: true };
   if (p?.state === 'asked') return { label: 'Waiting…', wait: true };
   if (talking(p)) return { label: 'Open', go: () => openChat(p) };
-  return { label: 'Say hi', go: () => sayHi(person) };
+  return { label: 'Connect', go: () => connectTo(person) };
 }
 
 function radarScreen() {
@@ -833,12 +791,13 @@ function radarScreen() {
   return [
     h('div', { class: 'radar live' }, h('div', { class: 'ring' }), sweep(), h('div', { class: 'radar-dot' }), blips),
     h('p', { class: 'radar-count' }, headline),
-    h('p', { class: 'radar-hint' }, count ? 'Tap someone to say hi.' : r.status === 'on' ? 'Leave this open. People appear as they open Tap around you.' : ''),
+    h('p', { class: 'radar-hint' }, count ? 'Tap someone to connect.' : r.status === 'on' ? 'Leave this open. People appear as they open Tap around you.' : ''),
+    r.more ? h('p', { class: 'radar-more' }, `+${r.more} more nearby. Showing the closest ${count}.`) : null,
     incomingSection(),
     listed.length ? h('div', { class: 'list' }, listed.map((person) => {
       const a = actionFor(person);
       const p = S.peers[person.device];
-      const meta = p?.state === 'connected' ? 'In your People' : p?.state === 'chat' ? 'Chatting' : person.near === 'here' ? 'Right here' : 'Nearby';
+      const meta = p?.state === 'connected' ? 'In your People' : person.near === 'here' ? 'Right here' : 'Nearby';
       return personRow(person, meta, '', h('button', { class: `pill${a.wait ? ' waiting' : ''}`, disabled: !a.go, onclick: a.go || null }, a.label));
     })) : null,
     h('div', { class: 'center' }, h('button', { class: 'link', onclick: () => stopRadar() }, 'Turn off radar')),
@@ -849,13 +808,14 @@ function incomingSection() {
   const incoming = Object.values(S.peers).filter((p) => p.state === 'incoming');
   if (!incoming.length) return null;
   return h('div', { class: 'list' },
-    h('div', { class: 'section' }, 'Wants to chat'),
-    incoming.map((p) => personRow(p, 'Said hi', 'incoming',
+    h('div', { class: 'section' }, 'Wants to connect'),
+    incoming.map((p) => personRow(p, 'Sent a connect request', 'incoming',
       h('button', { class: 'icon-btn', 'aria-label': `Decline ${p.name}`, onclick: () => decline(p) }, '✕'),
-      h('button', { class: 'pill hot', onclick: () => accept(p) }, 'Chat'))));
+      h('button', { class: 'pill hot', onclick: () => accept(p) }, 'Accept'))));
 }
 
 function openChat(p) {
+  S.menu = false;
   S.chat = p.device;
   S.you = false;
   p.unread = 0;
@@ -864,13 +824,13 @@ function openChat(p) {
 
 function lastLine(p) {
   const m = p.msgs[p.msgs.length - 1];
-  if (!m) return p.state === 'asked' ? 'Waiting for them to say yes' : '';
+  if (!m) return p.state === 'asked' ? 'Waiting for them to accept' : '';
   return m.sys ? m.text : (m.mine ? 'You: ' : '') + m.text;
 }
 
 function chatsScreen() {
   const all = Object.values(S.peers).sort((a, b) => b.at - a.at);
-  const now = all.filter((p) => ['chat', 'asked', 'ended'].includes(p.state));
+  const now = all.filter((p) => p.state === 'asked');
   const people = all.filter((p) => p.state === 'connected');
   const row = (p) => h('button', { class: `row tap-row ${p.unread ? 'unread' : ''}`, onclick: () => openChat(p) },
     avatar(p.name, p.state === 'connected' ? p.theirConnect : ''),
@@ -881,16 +841,16 @@ function chatsScreen() {
   if (!all.length) {
     return [h('h2', { class: 'page-title' }, 'Chats'), h('div', { class: 'empty' },
       h('p', { class: 'empty-title' }, 'No chats yet'),
-      h('p', { class: 'sub' }, 'Turn on the radar and say hi to someone nearby.'),
+      h('p', { class: 'sub' }, 'Turn on the radar and connect with someone nearby.'),
       h('button', { class: 'pill', onclick: () => { S.tab = 'radar'; if (!S.radar.on) startRadar(); else render(); } }, 'Open radar'))];
   }
   return [
     h('h2', { class: 'page-title' }, 'Chats'),
     incomingSection(),
-    now.length ? h('div', { class: 'list' }, h('div', { class: 'section' }, 'Now'), now.map(row)) : null,
+    now.length ? h('div', { class: 'list' }, h('div', { class: 'section' }, 'Waiting'), now.map(row)) : null,
     h('div', { class: 'list' },
       h('div', { class: 'section' }, 'People', h('span', {}, people.length || '')),
-      people.length ? people.map(row) : h('p', { class: 'sub' }, 'When you both press Connect in a chat, they stay here.')),
+      people.length ? people.map(row) : h('p', { class: 'sub' }, 'People who accept your connect request, or whose request you accept, stay here.')),
   ];
 }
 
@@ -899,20 +859,18 @@ function chatScreen(p) {
   const near = onRadar(p.device);
   const where = near ? (near.near === 'here' ? 'Right here' : 'Nearby') : '';
   const status = {
-    asked: 'Waiting for them to say yes',
-    chat: where ? `${where} · chatting` : 'Chatting',
-    ended: 'Left the chat',
+    asked: 'Waiting for them to accept',
     connected: where ? `Connected · ${where.toLowerCase()}` : `Connected${p.met ? ` · met ${when(p.met)}` : ''}`,
-    incoming: 'Wants to chat',
+    incoming: 'Wants to connect',
   }[p.state];
   const head = h('header', { class: 'chat-head' },
-    h('button', { class: 'icon-btn back', 'aria-label': 'Back', onclick: () => { S.chat = null; if (p.state === 'ended') leave(p); else render(); } }, icon('back')),
+    h('button', { class: 'icon-btn back', 'aria-label': 'Back', onclick: () => { S.chat = null; render(); } }, icon('back')),
     avatar(p.name, p.state === 'connected' ? p.theirConnect : ''),
     h('div', { class: 'body' }, h('div', { class: 'name' }, p.name), h('div', { class: 'meta' }, status)),
-    h('details', { class: 'menu' }, h('summary', { 'aria-label': 'More', class: 'icon-btn' }, icon('more')),
+    h('details', { class: 'menu', open: S.menu, ontoggle: (e) => { S.menu = e.target.open; } }, h('summary', { 'aria-label': 'More', class: 'icon-btn' }, icon('more')),
       h('div', { class: 'menu-items' },
-        h('button', { onclick: () => leave(p) }, p.state === 'connected' ? 'Remove from People' : 'Leave chat'),
-        h('button', { class: 'danger', onclick: () => report(p) }, 'Report and block'))));
+        h('button', { onclick: () => { S.menu = false; leave(p); } }, p.state === 'connected' ? 'Remove from People' : 'Cancel request'),
+        h('button', { class: 'danger', onclick: () => { S.menu = false; report(p); } }, 'Report and block'))));
 
   const before = shownMsgs[p.device] ?? p.msgs.length;
   shownMsgs[p.device] = p.msgs.length;
@@ -937,23 +895,18 @@ function chatScreen(p) {
   const bubbles = h('div', { class: 'bubbles', 'aria-live': 'polite' }, lines);
 
   let bar = null;
-  if (p.state === 'chat') {
-    const spoke = p.msgs.some((m) => m.mine);
-    if (!spoke) {
-      bar = h('div', { class: 'chips' }, ICEBREAKERS.map((t) => h('button', { class: 'chip', onclick: () => say(p, t) }, t)));
-    } else if (p.myConnect && !p.theirConnect) {
-      bar = h('div', { class: 'connect-bar' }, h('span', {}, `Waiting for ${p.name} to press Connect too.`));
-    } else {
-      bar = h('div', { class: 'connect-bar' },
-        h('span', {}, p.theirConnect ? `${p.name} wants to connect.` : 'Both press Connect to keep each other.'),
-        h('button', { class: 'pill hot', onclick: () => pressConnect(p) }, 'Connect'));
-    }
+  if (p.state === 'connected' && !p.msgs.some((m) => m.mine)) {
+    bar = h('div', { class: 'chips' }, ICEBREAKERS.map((t) => h('button', { class: 'chip', onclick: () => say(p, t) }, t)));
   } else if (p.state === 'incoming') {
-    bar = h('div', { class: 'connect-bar' }, h('span', {}, `${p.name} said hi.`), h('button', { class: 'pill hot', onclick: () => accept(p) }, 'Chat'));
+    bar = h('div', { class: 'connect-bar' }, h('span', {}, `${p.name} wants to connect.`),
+      h('button', { class: 'pill', onclick: () => decline(p) }, 'Decline'),
+      h('button', { class: 'pill hot', onclick: () => accept(p) }, 'Accept'));
+  } else if (p.state === 'asked') {
+    bar = h('div', { class: 'connect-bar' }, h('span', {}, `Waiting for ${p.name} to accept.`));
   }
 
   const canType = talking(p);
-  const input = h('input', { class: 'text', id: `say-${p.device}`, maxlength: MAX_TEXT, autocomplete: 'off', enterkeyhint: 'send', placeholder: canType ? 'Message' : p.state === 'ended' ? `${p.name} left` : 'Waiting…', disabled: !canType, 'aria-label': 'Message' });
+  const input = h('input', { class: 'text', id: `say-${p.device}`, maxlength: MAX_TEXT, autocomplete: 'off', enterkeyhint: 'send', placeholder: canType ? 'Message' : p.state === 'incoming' ? 'Accept to chat' : 'Waiting…', disabled: !canType, 'aria-label': 'Message' });
   const composer = h('form', {
     class: 'composer', onsubmit: async (e) => {
       e.preventDefault();
@@ -1232,11 +1185,11 @@ async function start() {
   if (S.me) {
     await refreshWeek();
     expireAsks();
-    // Chats stuck before messages were resent: ask again, and they'll answer.
+    // Older versions had a chat step before connecting. Anyone you were chatting
+    // with is simply connected now.
     for (const p of Object.values(S.peers)) {
-      if (p.state === 'chat' && p.myConnect && !p.theirConnect && !(p.out || []).some((o) => o.msg.t === 'connect')) {
-        sendReliably(p, { t: 'connect', side: p.myConnect }).catch(() => {});
-      }
+      if (p.state === 'chat') { p.state = 'connected'; p.met ||= Date.now(); }
+      else if (p.state === 'ended') delete S.peers[p.device];
     }
     inboxLoop();
     if (localStorage.getItem('tap.radar') === 'on') startRadar();

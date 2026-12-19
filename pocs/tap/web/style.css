@@ -328,3 +328,5 @@ button.row:active { background: var(--surface); }
 .b-hint { font-size: 11px; color: var(--faint); line-height: 1.25; }
 .moment-xp { font-size: 22px; font-weight: 800; color: var(--side); margin: 18px 0 0; }
 .moment-extras { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; font-size: 14px; font-weight: 650; color: var(--muted); text-align: center; }
+.radar-more { text-align: center; color: var(--faint); font-size: 13px; margin: 2px 0 10px; }
+.connect-bar { gap: 8px; }

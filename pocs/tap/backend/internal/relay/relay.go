@@ -26,6 +26,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,7 @@ type Config struct {
 	Logf   func(format string, args ...any)
 
 	RadarM        float64       // how far the radar reaches
+	RadarMax      int           // how many people one radar lists, nearest first
 	Fresh         time.Duration // presence older than this is off the radar
 	MailTTL       time.Duration // undelivered mail is deleted after this
 	MailPerMinute int           // envelopes one phone may send a minute
@@ -53,7 +55,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		Now: time.Now, Logf: log.Printf,
-		RadarM: 100, Fresh: 30 * time.Second, MailTTL: 10 * time.Minute, MailPerMinute: 60,
+		RadarM: 100, RadarMax: 30, Fresh: 30 * time.Second, MailTTL: 10 * time.Minute, MailPerMinute: 60,
 		ReportWindow: 24 * time.Hour, ReportsToHide: 3, MaxSkew: time.Minute,
 	}
 }
@@ -166,6 +168,7 @@ func (s *Server) handleRadar(w http.ResponseWriter, r *http.Request, c caller) {
 		return
 	}
 	var people []person
+	more := 0
 	err := s.st.Tx(func(tx store.Tx) error {
 		now := s.cfg.Now()
 		if s.hidden(tx, c.device, now) {
@@ -176,13 +179,17 @@ func (s *Server) handleRadar(w http.ResponseWriter, r *http.Request, c caller) {
 			Geohash: req.Geohash, Lat: lat, Lon: lon, UpdatedAt: now}
 		tx.PutPresence(me)
 		people = s.nearby(tx, me, now)
+		if max := s.cfg.RadarMax; max > 0 && len(people) > max { // a crowd: the nearest are listed, the rest are only counted
+			more = len(people) - max
+			people = people[:max]
+		}
 		return nil
 	})
 	if err != nil {
 		s.writeErr(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"people": people})
+	writeJSON(w, 200, map[string]any{"people": people, "more": more})
 }
 
 func (s *Server) nearby(tx store.Tx, me store.Presence, now time.Time) []person {
@@ -200,12 +207,7 @@ func (s *Server) nearby(tx store.Tx, me store.Presence, now time.Time) []person 
 		}
 		out = append(out, person{Device: p.Device, Name: p.Name, SignKey: p.SignKey, BoxKey: p.BoxKey, Bind: p.Bind, Near: near, dist: d})
 	}
-	// Closest first.
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j].dist < out[j-1].dist; j-- {
-			out[j], out[j-1] = out[j-1], out[j]
-		}
-	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].dist < out[j].dist }) // closest first
 	return out
 }
 

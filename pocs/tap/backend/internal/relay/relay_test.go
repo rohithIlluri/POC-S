@@ -380,29 +380,42 @@ func TestARetriedInboxDoesNotRepeatMail(t *testing.T) {
 	}
 }
 
-// A crowd in one place: nobody is cut off, and nobody sees themselves.
-func TestRadarShowsEveryoneInACrowd(t *testing.T) {
+// A crowd in one place: each radar lists the nearest 30, counts the rest, and
+// never lists the phone itself.
+func TestRadarCapsAtTheNearest30(t *testing.T) {
 	ts := newServer(t, &clock{}, nil)
-	const crowd = 150
+	const crowd = 120
 	phones := make([]*phone, crowd)
 	for i := range phones {
 		phones[i] = newPhone(t, ts, fmt.Sprintf("P%d", i))
 		phones[i].radar("9yzgez3k")
 	}
-	start := time.Now()
-	slowest := time.Duration(0)
-	for _, p := range phones {
-		t0 := time.Now()
-		got := p.radar("9yzgez3k")
-		if d := time.Since(t0); d > slowest {
-			slowest = d
+	for _, p := range phones[:10] {
+		var v struct {
+			People []person
+			More   int
 		}
-		if len(got) != crowd-1 {
-			t.Fatalf("%s sees %d of %d others", p.name, len(got), crowd-1)
+		if err := p.do("POST", "/v1/radar", map[string]string{"name": p.name, "geohash": "9yzgez3k", "box_key": p.box, "bind": p.bind}, &v); err != nil {
+			t.Fatal(err)
 		}
-		if find(got, p) != nil {
+		if len(v.People) != 30 || v.More != crowd-1-30 {
+			t.Fatalf("%s sees %d and %d more; want 30 and %d more", p.name, len(v.People), v.More, crowd-1-30)
+		}
+		if find(v.People, p) != nil {
 			t.Fatalf("%s sees themselves", p.name)
 		}
 	}
-	t.Logf("%d phones in one cell: every radar lists the other %d; %d polls took %v (slowest %v)", crowd, crowd-1, crowd, time.Since(start).Round(time.Millisecond), slowest.Round(time.Millisecond))
+}
+
+func TestTheNearestAreTheOnesListed(t *testing.T) {
+	ts := newServer(t, &clock{}, func(c *relay.Config) { c.RadarMax = 2 })
+	me := newPhone(t, ts, "Me")
+	near, mid, far := newPhone(t, ts, "Near"), newPhone(t, ts, "Mid"), newPhone(t, ts, "Far")
+	far.radar("9yzgez3x") // a few cells away
+	mid.radar("9yzgez3m")
+	near.radar("9yzgez3k")
+	got := me.radar("9yzgez3k")
+	if len(got) != 2 || got[0].Name != "Near" {
+		t.Fatalf("want the 2 nearest, closest first; got %+v", got)
+	}
 }

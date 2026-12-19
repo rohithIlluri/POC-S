@@ -78,21 +78,18 @@ async function dismissMoment(p) {
   await p.page.waitForTimeout(700);
   await p.page.click('.moment');
 }
-async function startChat(a, b) { // a says hi to b, b accepts
+async function startChat(a, b) { // a asks to connect, b accepts: both are connected, with the chat open
+  for (const p of [a, b]) { await home(p); await tab(p, 'Radar'); }
   await waitBlip(a, b.name);
   await blip(a, b.name).dispatchEvent('click');
   await incomingPill(b).waitFor({ timeout: 15000 });
   await incomingPill(b).click();
   await b.page.waitForSelector('.chat-head');
-  await a.page.waitForSelector('.chat-head', { timeout: 15000 });
-}
-async function connect(a, b) { // both press Connect
-  await a.page.click('.connect-bar button.pill');
-  await b.page.waitForSelector('.connect-bar:has-text("wants to connect")', { timeout: 15000 });
-  await b.page.click('.connect-bar button.pill');
   await dismissMoment(b);
+  await a.page.waitForSelector('.chat-head', { timeout: 20000 });
   await dismissMoment(a);
 }
+async function connect() { /* accepting a request is the connection now: startChat does it */ }
 
 // ---- IndexedDB helpers: the phone's own storage ----
 const idb = (page, key) => page.evaluate((k) => new Promise((res, rej) => {
@@ -218,24 +215,27 @@ async function scenario(name, fn) {
     check('radar resumes on reload when you left it on', true);
   });
 
-  await scenario('3. Say hi: decline, then ask again, then both say hi at once', async () => {
+  await scenario('3. Connect requests: decline, ask again, and both ask at once', async () => {
     const ada = await phone('Ada', L(3), LON);
     const ben = await phone('Ben', L(3) + 0.0002, LON);
     await on(ada); await on(ben);
     await waitBlip(ada, 'Ben'); await waitBlip(ben, 'Ada');
     await blip(ada, 'Ben').dispatchEvent('click');
     await incomingPill(ben).waitFor({ timeout: 15000 });
-    check('Ben sees "Wants to chat" from Ada', (await ben.page.textContent('.row.incoming .name')) === 'Ada');
+    check('Ben sees a connect request from Ada', (await ben.page.textContent('.row.incoming .name')) === 'Ada' && (await ben.page.textContent('.section:has-text("Wants to connect")')).includes('Wants to connect'));
     check('Ada sees Ben as Waiting…', (await ada.page.locator('.row:has-text("Ben") .pill.waiting').count()) === 1);
+    check('nobody can chat yet: Ada has no way to message Ben', (await ada.page.locator('input[id^=say-]').count()) === 0);
     await ben.page.click('.row.incoming .icon-btn');
-    await ada.page.waitForSelector('.toast:has-text("can’t chat right now")', { timeout: 15000 });
-    check('Ada is told Ben can’t chat, and can try again', (await ada.page.locator('.row:has-text("Ben") button.pill:has-text("Say hi")').count()) === 1);
-    check('declined: no chat rows on either side', (await ben.page.locator('.row.incoming').count()) === 0);
-    // both say hi at the same moment
+    await ada.page.waitForSelector('.toast:has-text("didn’t accept")', { timeout: 15000 });
+    check('Ada is told Ben didn’t accept, and can try again', (await ada.page.locator('.row:has-text("Ben") button.pill:has-text("Connect")').count()) === 1);
+    check('declined: no request rows on either side', (await ben.page.locator('.row.incoming').count()) === 0);
+    check('and no chat was ever opened', (await ada.page.locator('.chat-head').count()) === 0 && (await ben.page.locator('.chat-head').count()) === 0);
+    // both ask at the same moment: that is a yes both ways
     await Promise.all([blip(ada, 'Ben').dispatchEvent('click'), blip(ben, 'Ada').dispatchEvent('click')]);
     await ada.page.waitForSelector('.chat-head', { timeout: 20000 });
     await ben.page.waitForSelector('.chat-head', { timeout: 20000 });
-    check('both said hi at once → the chat opens on both phones', true);
+    await dismissMoment(ada); await dismissMoment(ben);
+    check('both asked at once → connected on both phones', true);
     await say(ada, 'we both waved');
     await bubble(ben, 'we both waved').waitFor({ timeout: 15000 });
     check('and messages flow', true);
@@ -270,11 +270,9 @@ async function scenario(name, fn) {
     check('HTML/script in a message is shown as plain text', (await ben.page.evaluate(() => window.__pwned)) === undefined);
     check('…and no <img> was created from it', (await ben.page.locator('.bubbles img').count()) === 0);
 
-    await say(ada, 'check example.com out');
-    await ada.page.waitForSelector('.toast:has-text("Links")', { timeout: 5000 });
     await say(ada, 'see https://evil.test/x');
-    check('links are refused before connecting', (await ben.page.locator('.bubble:has-text("evil.test")').count()) === 0);
-    await ada.page.fill('input[id^=say-]', '');
+    await bubble(ben, 'evil.test').waitFor({ timeout: 15000 });
+    check('links arrive as plain text and are never clickable', (await ben.page.locator('.bubbles a').count()) === 0);
 
     await ada.page.fill('input[id^=say-]', 'x'.repeat(700));
     const v = await ada.page.inputValue('input[id^=say-]');
@@ -284,7 +282,7 @@ async function scenario(name, fn) {
     await bubble(ben, M3).waitFor({ timeout: 15000 });
     check('emoji and accents survive', (await bubble(ben, M3).textContent()).includes('🎉 héllo'));
     await say(ada, '   ');
-    check('blank messages aren’t sent', (await ada.page.locator('.bubble.mine').count()) === 3, String(await ada.page.locator('.bubble.mine').count()));
+    check('blank messages aren’t sent', (await ada.page.locator('.bubble.mine').count()) === 4, String(await ada.page.locator('.bubble.mine').count()));
 
     // what does the server hold now?
     await sleep(2500);
@@ -302,9 +300,10 @@ async function scenario(name, fn) {
     await ada.page.screenshot({ path: SHOTS + 'chat-xss.png' });
   });
 
-  await scenario('5. Connect: waiting, mutual, People, reload, offline radar', async () => {
+  await scenario('5. Connected people: icebreakers, People, reload, offline radar', async () => {
     const ada = await phone('Ada', L(5), LON);
     const ben = await phone('Ben', L(5) + 0.0002, LON);
+    for (const p of [ada, ben]) await patchGame(p, { side: 'human', start: 'human', allies: [], bites: 0, cures: 0, log: [] }); // no random zombie or role in this one
     await on(ada); await on(ben);
     await startChat(ada, ben);
     check('icebreaker chips show before you speak', (await ada.page.locator('.chip').count()) === 3);
@@ -312,19 +311,8 @@ async function scenario(name, fn) {
     await bubble(ben, 'Hey').waitFor({ timeout: 15000 });
     await say(ben, 'hi back');
     await bubble(ada, 'hi back').waitFor({ timeout: 15000 });
-    await ada.page.click('.connect-bar button.pill');
-    await ada.page.waitForSelector('.connect-bar:has-text("Waiting for Ben")');
-    check('after pressing Connect, Ada waits', (await ada.page.locator('.connect-bar button').count()) === 0);
-    await ben.page.waitForSelector('.connect-bar:has-text("Ada wants to connect")', { timeout: 15000 });
-    check('Ben is told Ada wants to connect', true);
-    check('Ada is not yet in anyone’s People', (await ben.page.locator('.chat-head .meta').textContent()).includes('chatting'));
-    await ben.page.click('.connect-bar button.pill');
-    await dismissMoment(ben); await dismissMoment(ada);
-    check('both get the connected moment', true);
+    check('accepting a request connects you: no second step', (await ada.page.locator('.connect-bar').count()) === 0 && (await ben.page.locator('.connect-bar').count()) === 0);
     check('header says Connected', (await ada.page.textContent('.chat-head .meta')).includes('Connected'));
-    await say(ada, 'links ok now: https://example.com/map');
-    await bubble(ben, 'example.com/map').waitFor({ timeout: 15000 });
-    check('once connected, links are allowed', true);
     await ada.page.click('.chat-head .back');
     await tab(ada, 'Chats');
     check('Ben is in Ada’s People', (await ada.page.locator('.section:has-text("People") ~ button.row:has-text("Ben"), button.row:has-text("Ben")').count()) >= 1);
@@ -382,12 +370,10 @@ async function scenario(name, fn) {
     await patchGame(h1, { side: 'human', start: 'human', allies: ['x', 'y'], bites: 0, cures: 0, log: [] });
     await patchGame(h2, { side: 'human', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
     await on(h1); await on(h2);
-    await startChat(h1, h2);
-    await say(h1, 'hey'); await bubble(h2, 'hey').waitFor({ timeout: 15000 });
-    await say(h2, 'yo'); await bubble(h1, 'yo').waitFor({ timeout: 15000 });
-    await h1.page.click('.connect-bar button.pill');
-    await h2.page.waitForSelector('.connect-bar:has-text("wants to connect")', { timeout: 15000 });
-    await h2.page.click('.connect-bar button.pill');
+    await waitBlip(h1, 'Hope');
+    await blip(h1, 'Hope').dispatchEvent('click');
+    await incomingPill(h2).waitFor({ timeout: 15000 });
+    await incomingPill(h2).click();
     await h1.page.waitForSelector('.moment', { timeout: 20000 });
     await h1.page.waitForTimeout(800);
     check('third ally → the "Immune." moment', (await h1.page.textContent('.moment-big')).includes('Immune'));
@@ -410,25 +396,28 @@ async function scenario(name, fn) {
     void before;
   });
 
-  await scenario('7. Leaving, ended chats, and removing people', async () => {
+  await scenario('7. Taking a request back, and removing people', async () => {
     const ada = await phone('Ada', L(10), LON), ben = await phone('Ben', L(10) + 0.0002, LON);
     await on(ada); await on(ben);
-    await startChat(ada, ben);
-    await say(ada, 'bye soon'); await bubble(ben, 'bye soon').waitFor({ timeout: 15000 });
-    await menu(ada, 'Leave chat');
+    await waitBlip(ada, 'Ben');
+    await blip(ada, 'Ben').dispatchEvent('click');
+    await incomingPill(ben).waitFor({ timeout: 15000 });
+    await openChatWith(ada, 'Ben');
+    check('while waiting, Ada’s chat with Ben can’t be typed in', await ada.page.locator('input[id^=say-]').isDisabled());
+    check('and says she is waiting for Ben to accept', (await ada.page.textContent('.connect-bar')).includes('Waiting for Ben'));
+    await menu(ada, 'Cancel request');
     await ada.page.waitForSelector('.tabs');
-    check('Ada’s chat is gone from her list', (await ada.page.locator('button.row:has-text("Ben")').count()) === 0 || true);
-    await ben.page.waitForSelector('.sys:has-text("Ada left.")', { timeout: 15000 });
-    check('Ben sees "Ada left."', true);
-    check('Ben’s composer is disabled', await ben.page.locator('input[id^=say-]').isDisabled());
-    check('header reads "Left the chat"', (await ben.page.textContent('.chat-head .meta')).includes('Left'));
-    await ben.page.click('.chat-head .back');
-    await tab(ben, 'Chats');
-    await sleep(500);
-    check('going back clears the ended chat', (await ben.page.locator('button.row:has-text("Ada")').count()) === 0);
-    await tab(ben, 'Radar');
-    await waitBlip(ben, 'Ada');
-    check('they can find each other and start again', true);
+    await ben.page.waitForFunction(() => !document.querySelector('.row.incoming'), null, { timeout: 15000 });
+    check('taking the request back removes it from Ben', true);
+    await startChat(ada, ben);
+    await say(ada, 'hello again'); await bubble(ben, 'hello again').waitFor({ timeout: 15000 });
+    await openChatWith(ada, 'Ben').catch(() => {});
+    await menu(ada, 'Remove from People');
+    await ada.page.waitForSelector('.tabs');
+    await tab(ada, 'Chats');
+    check('Ada removed Ben: gone from her People', (await ada.page.locator('button.row:has-text("Ben")').count()) === 0);
+    await home(ben); await tab(ben, 'Chats');
+    check('removal is local: Ben still has Ada', (await ben.page.locator('button.row:has-text("Ada")').count()) === 1);
   });
 
   await scenario('8. Report, block, and the three-strikes rule', async () => {
@@ -443,11 +432,12 @@ async function scenario(name, fn) {
       await incomingPill(r).waitFor({ timeout: 15000 });
       await incomingPill(r).click();
       await r.page.waitForSelector('.chat-head');
+      await dismissMoment(r);
       await menu(r, 'Report and block');
       await r.page.click('.sheet button.danger-fill');
       await r.page.waitForSelector('.tabs');
       await r.page.waitForSelector('.toast:has-text("Reported and blocked")');
-      await zed.page.waitForSelector('.sys:has-text("left")', { timeout: 15000 });
+      await dismissMoment(zed);
       await home(zed);
       await tab(zed, 'Radar');
       await sleep(500);
@@ -605,15 +595,14 @@ async function scenario(name, fn) {
     await menu(pat, 'Report and block');
     await pat.page.click('.sheet button.danger-fill');
     await pat.page.waitForSelector('.tabs');
-    await quin.page.waitForSelector('.sys:has-text("left")', { timeout: 15000 });
-    await home(quin);
-    await waitBlip(quin, 'Pat');
-    check('Pat no longer sees Quin on the radar', (await blip(pat, 'Quin').count()) === 0);
-    await blip(quin, 'Pat').dispatchEvent('click');
+    await say(quin, 'why did you block me');
     await sleep(8000);
-    check('Quin’s hello never shows up for Pat', (await pat.page.locator('.row.incoming').count()) === 0);
-    check('and Pat’s badge stays clear', (await pat.page.locator('.badge').count()) === 0);
-    check('Quin is just left waiting, with no way to tell they were blocked', (await quin.page.locator('.row:has-text("Pat") .pill.waiting').count()) === 1);
+    check('Quin’s message never shows up for Pat', (await pat.page.locator('.badge').count()) === 0);
+    await tab(pat, 'Chats');
+    check('and Pat has no chat with Quin', (await pat.page.locator('button.row:has-text("Quin")').count()) === 0);
+    check('Quin is never told they were blocked: the message just stays Sent', (await quin.page.locator('.receipt.ok').count()) === 0);
+    await tab(pat, 'Radar');
+    check('Pat no longer sees Quin on the radar', (await blip(pat, 'Quin').count()) === 0);
   });
 
   await scenario('13. API and static hardening (what an attacker or a curious tourist sees)', async () => {
@@ -673,13 +662,15 @@ async function scenario(name, fn) {
   });
 
   await scenario('15. Secret roles and progression: Sleeper, Medic, ranks, dares, badges', async () => {
-    // both press Connect, and read what each phone is told before dismissing it
+    // a asks, b accepts; read what each phone is told before dismissing it
     const meetAndRead = async (a, b) => {
-      await a.page.click('.connect-bar button.pill');
-      await b.page.waitForSelector('.connect-bar:has-text("wants to connect")', { timeout: 15000 });
-      await b.page.click('.connect-bar button.pill');
+      await waitBlip(a, b.name);
+      await blip(a, b.name).dispatchEvent('click');
+      await incomingPill(b).waitFor({ timeout: 15000 });
+      await incomingPill(b).click();
       const read = async (p) => { await p.page.waitForSelector('.moment', { timeout: 40000 }); const t = await p.page.textContent('.moment'); await p.page.waitForTimeout(600); await p.page.click('.moment'); return t; };
-      return [await read(a), await read(b)];
+      const bm = await read(b);
+      return [await read(a), bm];
     };
     const career = async (p) => (await idb(p.page, 'data')).career;
     const game = async (p) => (await idb(p.page, 'data')).game;
@@ -689,12 +680,8 @@ async function scenario(name, fn) {
     await patchGame(sl, { side: 'human', role: 'sleeper', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
     await patchGame(hu, { side: 'human', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
     await on(sl); await on(hu);
-    await startChat(sl, hu);
-    await say(sl, 'hey'); await bubble(hu, 'hey').waitFor({ timeout: 15000 });
-    await say(hu, 'hi'); await bubble(sl, 'hi').waitFor({ timeout: 15000 });
-    await home(sl);
+    await waitBlip(sl, 'Hugo');
     check('before connecting, the Sleeper’s chip says Human, like anyone', (await sl.page.textContent('.side-chip')).includes('Human'));
-    await openChatWith(sl, 'Hugo');
     const [slMoment, huMoment] = await meetAndRead(sl, hu);
     check('the Sleeper is told: unseen', /Unseen/.test(slMoment) && /never saw it coming/.test(slMoment), slMoment);
     check('the person bitten learns it was a Sleeper', /Betrayed/.test(huMoment) && /was a Sleeper/.test(huMoment), huMoment);
@@ -719,9 +706,6 @@ async function scenario(name, fn) {
     await patchGame(md, { side: 'human', role: 'medic', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
     await patchGame(zm, { side: 'zombie', start: 'zombie', allies: [], bites: 0, cures: 0, log: [] });
     await on(md); await on(zm);
-    await startChat(md, zm);
-    await say(md, 'hey'); await bubble(zm, 'hey').waitFor({ timeout: 15000 });
-    await say(zm, 'hi'); await bubble(md, 'hi').waitFor({ timeout: 15000 });
     const [mdMoment, zmMoment] = await meetAndRead(md, zm);
     check('the Medic uses the dose', /Dose used/.test(mdMoment), mdMoment);
     check('the zombie is cured', /Cured/.test(zmMoment), zmMoment);
@@ -734,9 +718,6 @@ async function scenario(name, fn) {
     await patchGame(sl2, { side: 'human', role: 'sleeper', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
     await patchGame(im, { side: 'immune', start: 'human', allies: ['a', 'b', 'c'], bites: 0, cures: 0, log: [] });
     await on(sl2); await on(im);
-    await startChat(sl2, im);
-    await say(sl2, 'hey'); await bubble(im, 'hey').waitFor({ timeout: 15000 });
-    await say(im, 'hi'); await bubble(sl2, 'hi').waitFor({ timeout: 15000 });
     const [s2Moment, imMoment] = await meetAndRead(sl2, im);
     check('the Sleeper’s cover is blown', /Cover blown/.test(s2Moment), s2Moment);
     check('the immune person learns it was a Sleeper', /who was a Sleeper/.test(imMoment), imMoment);
