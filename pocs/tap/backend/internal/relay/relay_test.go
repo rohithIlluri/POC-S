@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -417,5 +418,37 @@ func TestTheNearestAreTheOnesListed(t *testing.T) {
 	got := me.radar("9yzgez3k")
 	if len(got) != 2 || got[0].Name != "Near" {
 		t.Fatalf("want the 2 nearest, closest first; got %+v", got)
+	}
+}
+
+func TestAVoiceMessageFitsButAnythingBiggerIsRefused(t *testing.T) {
+	ts := newServer(t, &clock{}, nil)
+	a, b := newPhone(t, ts, "Ada"), newPhone(t, ts, "Ben")
+	big := strings.Repeat("A", 80<<10) // a sealed 30-second clip is about this big
+	if err := a.do("POST", "/v1/send", map[string]string{"to": b.device, "payload": big}, nil); err != nil {
+		t.Fatalf("a voice-sized envelope should be accepted: %v", err)
+	}
+	if got := b.inbox(); len(got) != 1 || len(got[0].Payload) != len(big) {
+		t.Fatalf("it should arrive whole; got %d envelopes", len(got))
+	}
+	err := a.do("POST", "/v1/send", map[string]string{"to": b.device, "payload": strings.Repeat("A", 100<<10)}, nil)
+	if err == nil {
+		t.Fatal("an envelope over the limit must be refused")
+	}
+}
+
+func TestMicrophoneAndMediaAreAllowedOnlyForThisSite(t *testing.T) {
+	ts := newServer(t, &clock{}, nil)
+	res, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	pp, csp := res.Header.Get("Permissions-Policy"), res.Header.Get("Content-Security-Policy")
+	if !strings.Contains(pp, "microphone=(self)") || !strings.Contains(pp, "camera=()") {
+		t.Fatalf("permissions policy: %s", pp)
+	}
+	if !strings.Contains(csp, "media-src 'self' blob:") || strings.Contains(csp, "unsafe-") {
+		t.Fatalf("csp: %s", csp)
 	}
 }

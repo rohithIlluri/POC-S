@@ -93,14 +93,14 @@ func New(cfg Config, st store.Store) *Server {
 const forgetEvery = 15 * time.Second
 
 const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
-	"connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	"connect-src 'self'; media-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Content-Security-Policy", contentSecurityPolicy)
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
-	h.Set("Permissions-Policy", "geolocation=(self), camera=(), microphone=(), payment=(), usb=()")
+	h.Set("Permissions-Policy", "geolocation=(self), camera=(), microphone=(self), payment=(), usb=()")
 	h.Set("Cross-Origin-Opener-Policy", "same-origin")
 	h.Set("Cache-Control", "no-cache") // the app files are tiny; a fix should reach phones at once
 	s.forgetOld()
@@ -225,7 +225,9 @@ func (s *Server) handleRadarOff(w http.ResponseWriter, _ *http.Request, c caller
 
 // ---- mail ----
 
-const maxPayload = 12 << 10
+// Room for a 30-second voice message (about 40 KB of audio, which grows by a
+// third each time it is base64-encoded: once by the phone, once when sealed).
+const maxPayload = 96 << 10
 
 func (s *Server) handleSend(w http.ResponseWriter, r *http.Request, c caller) {
 	var req struct {

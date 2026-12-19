@@ -6,9 +6,15 @@ after each step.
 
 - sign-up stores nothing on the server
 - radar: who sees whom, "here" vs "nearby", across instances
-- hi, decline, mutual hi, chat, links, 500-character limit, HTML/script in
+- connect requests: decline, ask again, both ask at once, taking one back;
+  nobody can message before accepting
+- chat, links as plain text, 500-character limit, HTML/script in
   names and messages
-- Connect, People, Outbreak rules (bite, cure, immunity, weekly reset)
+- People, Outbreak rules (bite, cure, immunity, weekly reset), secret roles,
+  ranks, dares and badges
+- voice messages: record, cancel, deliver, play to the end; profile photos:
+  strangers never see them, connections do, removal reaches them
+- the radar lists the nearest 30 in a crowd (server tests)
 - leaving, reporting, blocking, three-strikes
 - offline phones, sleeping phones, resends, receipts
 - a message received just before the page dies

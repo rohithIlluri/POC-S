@@ -33,7 +33,7 @@ const phones = [];
 
 async function phone(name, lat, lon, opts = {}) {
   const base = opts.base || BASES[nextBase++ % 2];
-  const ctx = await browser.newContext({ viewport: { width: 390, height: 780 }, geolocation: { latitude: lat, longitude: lon }, permissions: ['geolocation'], acceptDownloads: true });
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 780 }, geolocation: { latitude: lat, longitude: lon }, permissions: ['geolocation', 'microphone'], acceptDownloads: true });
   const page = await ctx.newPage();
   const p = { name, ctx, page, base, errors: [], headers: [], lat, lon };
   page.on('pageerror', (e) => p.errors.push('pageerror: ' + e.message));
@@ -98,7 +98,7 @@ const idb = (page, key) => page.evaluate((k) => new Promise((res, rej) => {
   r.onsuccess = () => {
     const db = r.result;
     const q = db.transaction('kv').objectStore('kv').get(k);
-    q.onsuccess = () => { db.close(); res(k === 'me' ? { name: q.result?.name, device: q.result?.device, signExtractable: q.result?.sign?.extractable, boxExtractable: q.result?.box?.extractable, hasPrivateJwk: !!q.result?.d } : q.result); };
+    q.onsuccess = () => { db.close(); res(k === 'me' ? { name: q.result?.name, device: q.result?.device, signExtractable: q.result?.sign?.extractable, boxExtractable: q.result?.box?.extractable, hasPrivateJwk: !!q.result?.d, photoLen: q.result?.photo?.length || 0, photoHead: (q.result?.photo || '').slice(0, 23) } : q.result); };
   };
 }), key);
 async function patchGame(p, patch) {
@@ -148,7 +148,7 @@ async function scenario(name, fn) {
 }
 
 (async () => {
-  browser = await chromium.launch();
+  browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] }); // a made-up microphone, so voice messages can be recorded
   const L = (k) => 38.6 + k * 0.02; // each scenario gets its own patch of map
   const LON = -90.18;
 
@@ -726,6 +726,93 @@ async function scenario(name, fn) {
     // rank only ever goes up, and none of it travels to the server
     check('the secret role, rank and badges never crossed the wire', !/sleeper|medic|"role"|badge|"xp"/i.test(everyBody.join('\n')));
     check('and the server’s tables hold none of it', !/sleeper|medic|badge/i.test(rows("select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t").join('\n')));
+  });
+
+  await scenario('16. Voice messages and profile photos', async () => {
+    const ada = await phone('Ada', L(24), LON), ben = await phone('Ben', L(24) + 0.0002, LON);
+    for (const p of [ada, ben]) await patchGame(p, { side: 'human', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
+    await on(ada); await on(ben);
+    await startChat(ada, ben);
+
+    // --- voice ---
+    check('the chat has a microphone button', (await ada.page.locator('button.mic').count()) === 1);
+    await ada.page.click('button.mic');
+    await ada.page.waitForSelector('.composer.recording', { timeout: 10000 });
+    await ada.page.waitForTimeout(2300);
+    check('while recording, the timer runs', /^0:0[1-9]$/.test((await ada.page.textContent('#rec-time')).trim()), await ada.page.textContent('#rec-time'));
+    await ada.page.click('.composer.recording .send');
+    await ada.page.waitForSelector('.bubble.voice.mine', { timeout: 10000 });
+    await ben.page.waitForSelector('.bubble.voice', { timeout: 20000 });
+    check('Ben receives a voice message of about the same length', /^0:0[1-5]$/.test((await ben.page.textContent('.bubble.voice .vdur')).trim()), await ben.page.textContent('.bubble.voice .vdur'));
+    await ada.page.waitForSelector('.receipt:has-text("Delivered")', { timeout: 30000 });
+    check('Ada sees it Delivered', true);
+    await ben.page.click('.bubble.voice .vplay');
+    await ben.page.waitForSelector('.vplay[aria-label^="Pause"]', { timeout: 5000 });
+    check('tapping play starts the clip', true);
+    await ben.page.waitForSelector('.vplay[aria-label^="Play"]', { timeout: 15000 });
+    check('the clip plays through to the end', true);
+    await ada.page.click('.bubble.voice.mine .vplay');
+    await ada.page.waitForSelector('.vplay[aria-label^="Pause"]', { timeout: 5000 });
+    check('the sender can replay their own clip', true);
+    await ada.page.click('.bubble.voice.mine .vplay'); // pause
+    const stored = await ben.page.evaluate(() => new Promise((res, rej) => {
+      const r = indexedDB.open('tap-local', 1);
+      r.onerror = () => rej(r.error);
+      r.onsuccess = () => {
+        const db = r.result;
+        const tx = db.transaction('kv');
+        const keys = tx.objectStore('kv').getAllKeys();
+        const data = tx.objectStore('kv').get('data');
+        tx.oncomplete = () => { db.close(); res({ keys: keys.result.filter((x) => String(x).startsWith('a:')).length, dataSize: JSON.stringify(data.result).length }); };
+      };
+    }));
+    check('the clip is kept apart from the chat data, on the phone only', stored.keys >= 1 && stored.dataSize < 30000, JSON.stringify(stored));
+    const before = await ada.page.locator('.bubble.voice').count();
+    await ada.page.click('button.mic');
+    await ada.page.waitForSelector('.composer.recording');
+    await ada.page.waitForTimeout(800);
+    await ada.page.click('.composer.recording .mic.cancel');
+    await ada.page.waitForSelector('form.composer');
+    await ada.page.waitForTimeout(1500);
+    check('cancelling a recording sends nothing', (await ada.page.locator('.bubble.voice').count()) === before && (await ben.page.locator('.bubble.voice').count()) === before);
+    check('the audio never crossed the wire unsealed', !everyBody.join('\n').includes('GkXfo'));
+
+    // --- photos ---
+    const RED = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+    const setPhoto = async (p) => {
+      await home(p);
+      await p.page.click('button.me');
+      await p.page.setInputFiles('#photo', { name: 'me.png', mimeType: 'image/png', buffer: RED });
+      await p.page.waitForSelector('.avatar.big img', { timeout: 10000 });
+      await p.page.click('.chat-head .back');
+    };
+    const cy = await phone('Cy', L(25), LON), di = await phone('Di', L(25) + 0.0002, LON);
+    for (const p of [cy, di]) await patchGame(p, { side: 'human', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
+    await setPhoto(cy);
+    const me = await idb(cy.page, 'me');
+    check('the photo is a small JPEG made on the phone', me.photoHead === 'data:image/jpeg;base64,' && me.photoLen > 100 && me.photoLen <= 12000, JSON.stringify([me.photoHead, me.photoLen]));
+    await on(cy); await on(di);
+    await waitBlip(di, 'Cy');
+    check('strangers on the radar never see a photo', (await di.page.locator('img').count()) === 0 && (await di.page.locator('.blip img, .row img').count()) === 0);
+    await startChat(cy, di);
+    await di.page.waitForSelector('.chat-head .avatar img', { timeout: 20000 });
+    check('once connected, Di sees Cy’s photo', true);
+    await cy.page.screenshot({ path: SHOTS + 'chat-voice.png' });
+    await di.page.screenshot({ path: SHOTS + 'chat-photo.png' });
+    await home(di);
+    await tab(di, 'Chats');
+    check('and in Di’s People', (await di.page.locator('button.row:has-text("Cy") img').count()) === 1);
+    // a photo added later reaches people already connected, and removing it takes it away
+    await setPhoto(ada);
+    await openChatWith(ben, 'Ada').catch(async () => { await home(ben); await openChatWith(ben, 'Ada'); });
+    await ben.page.waitForSelector('.chat-head .avatar img', { timeout: 20000 });
+    check('a photo added later reaches people you’re already connected with', true);
+    await home(ada); await ada.page.click('button.me');
+    await ada.page.click('text=Remove photo');
+    await ben.page.waitForSelector('.chat-head .avatar:not(.has-photo)', { timeout: 20000 });
+    check('removing it takes it away from them', true);
+    check('no photo crossed the wire unsealed', !everyBody.join('\n').includes('data:image/jpeg'));
+    check('and no voice or photo is in the server’s tables', !/GkXfo|data:image/.test(rows("select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t").join('\n')));
   });
 
   // final accounting

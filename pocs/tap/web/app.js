@@ -13,6 +13,7 @@ import { newIdentity, signRequest, seal, open, deviceId, verifyText, b64 } from 
 import { thisWeek, meet, SIDES, ROLES, ALLIES_FOR_IMMUNITY } from './game.js';
 import { freshCareer, rankOf, record, todaysDare, dareInfo, streakNow, BADGES, XP } from './career.js';
 import { geohash } from './geo.js';
+import { VOICE_MAX_SECONDS, VOICE_MAX_BYTES, VOICE_BITS_PER_SECOND, PHOTO_PIXELS, PHOTO_MAX_CHARS, pickMime, formatDuration, checkVoice, isPhoto } from './media.js';
 
 const RADAR_MS = 4000;
 const INBOX_MS = 2000;
@@ -69,6 +70,8 @@ const S = {
   career: null, // XP, streak, daily dare, badges: what stays when the week starts over
   peek: false, // the secret role card is showing
   menu: false, // the chat's ··· menu is open (kept across redraws)
+  rec: null, // a voice message being recorded
+  playing: '', // the id of the voice message that is playing
   tab: 'radar',
   chat: null, // the device whose chat is open
   you: false, // the You screen is open
@@ -136,7 +139,7 @@ const newId = () => b64.encode(crypto.getRandomValues(new Uint8Array(9)));
 // resent with backoff, until p acks it. Only errors that a retry can't fix
 // are thrown.
 async function sendReliably(p, msg) {
-  msg.id = newId();
+  msg.id ||= newId();
   const item = { id: msg.id, msg, at: Date.now(), last: 0, wait: RETRY_FIRST_MS, sent: false };
   (p.out ||= []).push(item);
   await saveNow(); // queued for good before the first try
@@ -367,6 +370,22 @@ async function handle(p, m, msg, box, now) {
       if (S.chat !== p.device || document.hidden) buzz();
       break;
     }
+    case 'voice': {
+      const clip = talking(p) && checkVoice(msg);
+      if (!clip || typeof msg.id !== 'string') return false;
+      await store(`a:${msg.id}`, { mime: clip.mime, audio: clip.audio });
+      p.msgs.push({ mine: false, voice: { dur: clip.dur, mime: clip.mime }, at: now, id: msg.id });
+      if (S.chat !== p.device) p.unread = (p.unread || 0) + 1;
+      notify(p.name, 'Voice message', p.device);
+      if (S.chat !== p.device || document.hidden) buzz();
+      break;
+    }
+    case 'photo':
+      if (!talking(p)) return false;
+      if (msg.img === '') delete p.photo;
+      else if (isPhoto(msg.img)) p.photo = msg.img;
+      else return false;
+      break;
     case 'leave': // they took their request back
       if (!p || p.state === 'connected') return false;
       delete S.peers[m.from];
@@ -466,6 +485,151 @@ async function say(p, text) {
   return true;
 }
 
+// ---- voice messages ----
+
+function micError(e) {
+  return e?.name === 'NotAllowedError' ? 'Allow the microphone to send voice messages.'
+    : e?.name === 'NotFoundError' ? 'No microphone found.' : 'Voice messages aren’t available here.';
+}
+
+async function startRecording(p) {
+  if (S.rec || !talking(p)) return;
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') { toast('Voice messages aren’t available here.'); return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) { toast(micError(e)); return; }
+  const mimeType = pickMime((m) => MediaRecorder.isTypeSupported(m));
+  let recorder;
+  try { recorder = new MediaRecorder(stream, { ...(mimeType ? { mimeType } : {}), audioBitsPerSecond: VOICE_BITS_PER_SECOND }); } catch { stream.getTracks().forEach((t) => t.stop()); toast('Voice messages aren’t available here.'); return; }
+  const rec = { device: p.device, recorder, stream, chunks: [], bytes: 0, start: Date.now(), cancelled: false, mime: recorder.mimeType || mimeType };
+  recorder.ondataavailable = (e) => {
+    if (!e.data?.size) return;
+    rec.chunks.push(e.data);
+    rec.bytes += e.data.size;
+    if (rec.bytes >= VOICE_MAX_BYTES) stopRecording(true); // the size limit, before the time limit
+  };
+  recorder.onstop = () => finishRecording(rec);
+  S.rec = rec;
+  recorder.start(500);
+  rec.timer = setInterval(() => {
+    const t = (Date.now() - rec.start) / 1000;
+    const el = document.getElementById('rec-time');
+    if (el) el.textContent = formatDuration(t);
+    if (t >= VOICE_MAX_SECONDS) stopRecording(true);
+  }, 250);
+  render();
+}
+
+function stopRecording(send) {
+  const rec = S.rec;
+  if (!rec || rec.stopping) return;
+  rec.stopping = true;
+  rec.cancelled = !send;
+  clearInterval(rec.timer);
+  if (rec.recorder.state !== 'inactive') rec.recorder.stop(); else finishRecording(rec);
+}
+
+async function finishRecording(rec) {
+  rec.stream.getTracks().forEach((t) => t.stop());
+  if (S.rec === rec) S.rec = null;
+  const dur = Math.min((Date.now() - rec.start) / 1000, VOICE_MAX_SECONDS);
+  render();
+  const p = S.peers[rec.device];
+  if (rec.cancelled || !p || !talking(p)) return;
+  if (dur < 0.6 || !rec.chunks.length) { toast('Hold on a bit longer to record.'); return; }
+  const bytes = new Uint8Array(await new Blob(rec.chunks).arrayBuffer());
+  if (bytes.length > VOICE_MAX_BYTES * 1.5) { toast('That one’s too long. Keep it under 30 seconds.'); return; }
+  await sendVoice(p, { mime: rec.mime, audio: b64.encode(bytes), dur: Math.round(dur * 10) / 10 });
+}
+
+async function sendVoice(p, clip) {
+  const id = newId();
+  await store(`a:${id}`, { mime: clip.mime, audio: clip.audio }); // my own copy, to play back
+  const mine = { mine: true, voice: { dur: clip.dur, mime: clip.mime }, at: Date.now(), id };
+  p.msgs.push(mine);
+  p.at = Date.now();
+  try {
+    const sending = sendReliably(p, { t: 'voice', id, dur: clip.dur, mime: clip.mime, audio: clip.audio });
+    changed();
+    await sending;
+  } catch (e) {
+    mine.failed = true;
+    toast(problem(e));
+  }
+  changed();
+}
+
+const forgetAudio = (p) => Promise.all(p.msgs.filter((m) => m.voice && m.id).map((m) => idb('readwrite', (st) => st.delete(`a:${m.id}`)).catch(() => {})));
+
+let player = null;
+async function playVoice(m) {
+  if (!player) {
+    player = new Audio();
+    player.addEventListener('ended', () => { S.playing = ''; render(); });
+    player.addEventListener('timeupdate', () => {
+      const bar = document.querySelector('.vbar i');
+      if (bar && player.duration) bar.style.width = `${Math.min(100, (player.currentTime / player.duration) * 100)}%`;
+    });
+  }
+  if (S.playing === m.id) { player.pause(); S.playing = ''; render(); return; }
+  const clip = await load(`a:${m.id}`);
+  if (!clip) { toast('That clip is no longer on this phone.'); return; }
+  const bin = b64.decode(clip.audio);
+  if (player.src.startsWith('blob:')) URL.revokeObjectURL(player.src);
+  player.src = URL.createObjectURL(new Blob([bin], { type: clip.mime }));
+  S.playing = m.id;
+  render();
+  try { await player.play(); } catch { S.playing = ''; toast('Couldn’t play that clip.'); render(); }
+}
+
+// ---- profile photo ----
+
+// A photo is cut to a small square JPEG on this phone, which also drops the
+// place and time it was taken. It is sent only to people you've connected
+// with, sealed like a message. Strangers on the radar see only an initial.
+async function makePhoto(file) {
+  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  const side = Math.min(bmp.width, bmp.height);
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = PHOTO_PIXELS;
+  canvas.getContext('2d').drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, PHOTO_PIXELS, PHOTO_PIXELS);
+  bmp.close?.();
+  for (let q = 0.82; q >= 0.3; q -= 0.12) {
+    const url = canvas.toDataURL('image/jpeg', q);
+    if (isPhoto(url)) return url;
+  }
+  throw new Error('too big');
+}
+
+async function setPhoto(file) {
+  if (!file) return;
+  try {
+    S.me.photo = await makePhoto(file);
+  } catch {
+    toast('Couldn’t use that photo.');
+    return;
+  }
+  await store('me', S.me);
+  shareMyPhoto();
+  toast('Photo saved');
+  changed();
+}
+
+async function removePhoto() {
+  delete S.me.photo;
+  await store('me', S.me);
+  shareMyPhoto();
+  changed();
+}
+
+// shareMyPhoto sends the photo (or its removal) to connected people: one of
+// them if given, or all.
+function shareMyPhoto(only) {
+  const img = S.me.photo || '';
+  if (only && !img) return; // a new connection has nothing to hear about no photo
+  const to = only ? [only] : Object.values(S.peers).filter((p) => p.state === 'connected');
+  for (const p of to) sendReliably(p, { t: 'photo', img }).catch(() => {});
+}
+
 // refreshWeek makes sure this is this week's game. When a week ends, the
 // person is paid for surviving it, and the daily dare is picked for today.
 async function refreshWeek() {
@@ -495,6 +659,7 @@ async function finishConnect(p) {
   S.career = rec.career;
   p.msgs.push(sys(`You’re connected. ${r.text}`));
   if (!S.chat) { S.chat = p.device; S.you = false; }
+  shareMyPhoto(p);
   const moment = {
     kind: r.kind, text: r.text, name: p.name, side: S.game.side, allies: S.game.allies.length,
     exposed: r.exposed, spent: r.spent, myRole: r.myRole,
@@ -507,6 +672,7 @@ async function finishConnect(p) {
 }
 
 function leave(p) {
+  forgetAudio(p);
   if (p.state !== 'connected') sendQuietly(p, { t: 'leave' });
   delete S.peers[p.device];
   if (S.chat === p.device) S.chat = null;
@@ -617,6 +783,10 @@ const ICONS = {
   back: 'M15 5l-7 7 7 7',
   send: 'M12 19V5M5 12l7-7 7 7',
   more: 'M5 12h.01M12 12h.01M19 12h.01',
+  mic: 'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3',
+  vplay: 'M8 5l11 7-11 7z',
+  pause: 'M8 5v14M16 5v14',
+  close: 'M6 6l12 12M18 6L6 18',
 };
 function icon(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -630,7 +800,7 @@ function icon(name) {
 
 // A person is a letter in a circle. Once you're connected, the ring shows the
 // side they were on when you met.
-const avatar = (name, side = '', cls = '') => h('div', { class: `avatar ${cls}`, 'data-side': side || null, 'aria-hidden': 'true' }, initial(name));
+const avatar = (name, side = '', cls = '', photo = '') => h('div', { class: `avatar ${cls}${photo ? ' has-photo' : ''}`, 'data-side': side || null, 'aria-hidden': 'true' }, photo ? h('img', { src: photo, alt: '' }) : initial(name));
 const sideName = (side) => ({ human: 'Human', zombie: 'Zombie', immune: 'Immune' }[side] || 'Human');
 
 // ---- screens ----
@@ -735,7 +905,7 @@ function tabbed() {
 const sweep = () => h('div', { class: 'sweep', style: `animation-delay:-${(performance.now() % 4000) / 1000}s` });
 
 function personRow(person, meta, cls, ...actions) {
-  return h('div', { class: `row ${cls || ''}` }, avatar(person.name),
+  return h('div', { class: `row ${cls || ''}` }, avatar(person.name, '', '', S.peers[person.device]?.state === 'connected' ? S.peers[person.device].photo : ''),
     h('div', { class: 'body' }, h('div', { class: 'name' }, person.name), h('div', { class: 'meta' }, meta)),
     h('span', { class: 'row-buttons' }, ...actions));
 }
@@ -825,7 +995,7 @@ function openChat(p) {
 function lastLine(p) {
   const m = p.msgs[p.msgs.length - 1];
   if (!m) return p.state === 'asked' ? 'Waiting for them to accept' : '';
-  return m.sys ? m.text : (m.mine ? 'You: ' : '') + m.text;
+  return m.sys ? m.text : (m.mine ? 'You: ' : '') + (m.voice ? 'Voice message' : m.text);
 }
 
 function chatsScreen() {
@@ -833,7 +1003,7 @@ function chatsScreen() {
   const now = all.filter((p) => p.state === 'asked');
   const people = all.filter((p) => p.state === 'connected');
   const row = (p) => h('button', { class: `row tap-row ${p.unread ? 'unread' : ''}`, onclick: () => openChat(p) },
-    avatar(p.name, p.state === 'connected' ? p.theirConnect : ''),
+    avatar(p.name, p.state === 'connected' ? p.theirConnect : '', '', p.photo),
     h('div', { class: 'body' },
       h('div', { class: 'name-line' }, h('span', { class: 'name' }, p.name), h('span', { class: 'when' }, when(p.at))),
       h('div', { class: 'meta' }, lastLine(p))),
@@ -865,7 +1035,7 @@ function chatScreen(p) {
   }[p.state];
   const head = h('header', { class: 'chat-head' },
     h('button', { class: 'icon-btn back', 'aria-label': 'Back', onclick: () => { S.chat = null; render(); } }, icon('back')),
-    avatar(p.name, p.state === 'connected' ? p.theirConnect : ''),
+    avatar(p.name, p.state === 'connected' ? p.theirConnect : '', '', p.photo),
     h('div', { class: 'body' }, h('div', { class: 'name' }, p.name), h('div', { class: 'meta' }, status)),
     h('details', { class: 'menu', open: S.menu, ontoggle: (e) => { S.menu = e.target.open; } }, h('summary', { 'aria-label': 'More', class: 'icon-btn' }, icon('more')),
       h('div', { class: 'menu-items' },
@@ -880,7 +1050,9 @@ function chatScreen(p) {
     if (m.at - prevAt > 15 * 60000) lines.push(h('p', { class: 'stamp' }, when(m.at)));
     prevAt = m.at;
     const fresh = i >= before ? ' fresh' : '';
-    lines.push(m.sys ? h('p', { class: `sys${fresh}` }, m.text) : h('p', { class: `bubble${m.mine ? ' mine' : ''}${fresh}` }, m.text));
+    lines.push(m.sys ? h('p', { class: `sys${fresh}` }, m.text)
+      : m.voice ? voiceBubble(m, fresh)
+        : h('p', { class: `bubble${m.mine ? ' mine' : ''}${fresh}` }, m.text));
   });
   const last = [...p.msgs].reverse().find((m) => m.mine);
   if (last?.id || last?.failed) {
@@ -907,18 +1079,34 @@ function chatScreen(p) {
 
   const canType = talking(p);
   const input = h('input', { class: 'text', id: `say-${p.device}`, maxlength: MAX_TEXT, autocomplete: 'off', enterkeyhint: 'send', placeholder: canType ? 'Message' : p.state === 'incoming' ? 'Accept to chat' : 'Waiting…', disabled: !canType, 'aria-label': 'Message' });
-  const composer = h('form', {
-    class: 'composer', onsubmit: async (e) => {
-      e.preventDefault();
-      const text = input.value;
-      input.value = '';
-      if (!(await say(p, text))) {
-        const now = document.getElementById(input.id);
-        if (now && !now.value) now.value = text;
-      }
-    },
-  }, input, h('button', { type: 'submit', class: 'send', disabled: !canType, 'aria-label': 'Send' }, icon('send')));
+  const recording = S.rec && S.rec.device === p.device;
+  const composer = recording
+    ? h('div', { class: 'composer recording' },
+      h('button', { type: 'button', class: 'mic cancel', 'aria-label': 'Cancel recording', onclick: () => stopRecording(false) }, icon('close')),
+      h('div', { class: 'rec-info' }, h('span', { class: 'rec-dot' }), h('span', { id: 'rec-time' }, formatDuration((Date.now() - S.rec.start) / 1000)), h('span', { class: 'rec-max' }, `/ ${formatDuration(VOICE_MAX_SECONDS)}`)),
+      h('button', { type: 'button', class: 'send', 'aria-label': 'Send voice message', onclick: () => stopRecording(true) }, icon('send')))
+    : h('form', {
+      class: 'composer', onsubmit: async (e) => {
+        e.preventDefault();
+        const text = input.value;
+        input.value = '';
+        if (!(await say(p, text))) {
+          const now = document.getElementById(input.id);
+          if (now && !now.value) now.value = text;
+        }
+      },
+    }, input,
+    h('button', { type: 'button', class: 'mic', disabled: !canType, 'aria-label': 'Record a voice message', onclick: () => startRecording(p) }, icon('mic')),
+    h('button', { type: 'submit', class: 'send', disabled: !canType, 'aria-label': 'Send' }, icon('send')));
   return [head, bubbles, bar, composer];
+}
+
+function voiceBubble(m, fresh) {
+  const playing = S.playing === m.id;
+  return h('div', { class: `bubble voice${m.mine ? ' mine' : ''}${fresh}` },
+    h('button', { class: 'vplay', 'aria-label': playing ? 'Pause voice message' : 'Play voice message', onclick: () => playVoice(m) }, icon(playing ? 'pause' : 'vplay')),
+    h('div', { class: 'vbar', 'aria-hidden': 'true' }, h('i', {})),
+    h('span', { class: 'vdur' }, formatDuration(m.voice.dur)));
 }
 
 const MOMENTS = {
@@ -1073,8 +1261,12 @@ function youScreen() {
       h('button', { class: 'icon-btn back', 'aria-label': 'Back', onclick: () => { S.you = false; render(); } }, icon('back')),
       h('div', { class: 'body' }, h('div', { class: 'name' }, 'You'))),
     h('main', { class: 'screen' },
-      h('div', { class: 'hero' }, avatar(S.me.name, S.game?.side, 'big'), h('p', { class: 'you-name' }, S.me.name),
-        h('p', { class: 'sub' }, `${sideName(S.game?.side)} · ${people} ${people === 1 ? 'person' : 'people'}`)),
+      h('div', { class: 'hero' },
+        h('button', { class: 'photo-btn', 'aria-label': S.me.photo ? 'Change your photo' : 'Add a photo', onclick: () => document.getElementById('photo').click() }, avatar(S.me.name, S.game?.side, 'big', S.me.photo), h('span', { class: 'photo-add' }, S.me.photo ? 'Change' : 'Add photo')),
+        h('input', { type: 'file', id: 'photo', accept: 'image/*', hidden: true, onchange: (e) => { setPhoto(e.target.files[0]); e.target.value = ''; } }),
+        h('p', { class: 'you-name' }, S.me.name),
+        h('p', { class: 'sub' }, `${sideName(S.game?.side)} · ${people} ${people === 1 ? 'person' : 'people'}`),
+        S.me.photo ? h('button', { class: 'link', onclick: removePhoto }, 'Remove photo') : null),
       h('div', { class: 'section' }, 'Name'),
       h('form', {
         class: 'inline-form', onsubmit: async (e) => {
@@ -1086,6 +1278,7 @@ function youScreen() {
       }, nameInput, h('button', { type: 'submit', class: 'pill' }, 'Save')),
       h('div', { class: 'section' }, 'Privacy'),
       h('div', { class: 'card' },
+        h('p', {}, h('b', {}, 'Your photo is only for people you connect with.'), ' It’s cut small on this phone and sent sealed. Strangers on the radar see only your initial.'),
         h('p', {}, h('b', {}, 'Everything lives on this phone.'), ' Your People, chats and game are stored here and nowhere else.'),
         h('p', {}, h('b', {}, 'We keep nothing.'), ' Our server passes sealed messages along without reading them, and forgets them within 10 minutes.'),
         h('p', {}, h('b', {}, 'Clear this site’s data and it’s gone.'), ' Download a copy if you want one.')),
