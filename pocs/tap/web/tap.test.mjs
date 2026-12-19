@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { geohash } from './geo.js';
 import { newIdentity, deviceId, seal, open, signRequest, verifyText, b64 } from './crypto.js';
 import { isoWeek, outcome, meet, freshGame, thisWeek, startingSide, startingRole } from './game.js';
+import { checkVoice, isPhoto, pickMime, formatDuration, VOICE_MAX_BYTES, VOICE_MAX_SECONDS, PHOTO_MAX_CHARS } from './media.js';
 import { freshCareer, rankOf, record, todaysDare, dareInfo, dayKey, streakNow, DARES, BADGES, RANKS } from './career.js';
 
 test('geohash matches the reference', () => {
@@ -312,4 +313,41 @@ test('a rank-up is reported, and every badge can be earned', () => {
   const c = { ...freshCareer(), best: 7, totals: { connects: 25, bites: 10, cures: 10, sleeperBites: 3, exposed: 1, immune: 1, weeksSurvived: 1, doses: 1 } };
   assert.equal(BADGES.filter((b) => !b.test(c)).length, 0);
   assert.equal(new Set(BADGES.map((b) => b.id)).size, BADGES.length, 'unique ids');
+});
+
+// ---- voice clips and photos from other phones are untrusted ----
+
+test('only well-formed voice clips are accepted', () => {
+  const ok = { t: 'voice', dur: 4.26, mime: 'audio/webm;codecs=opus', audio: 'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2Vi' };
+  assert.deepEqual(checkVoice(ok), { dur: 4.3, mime: 'audio/webm;codecs=opus', audio: ok.audio });
+  // clips are encoded the way crypto.js encodes everything: URL-safe base64
+  const real = b64.encode(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0xfb, 0xff, 0xfe, 0x3e, 0x3f]));
+  assert.match(real, /[-_]/, 'the sample really uses the URL-safe characters');
+  assert.ok(checkVoice({ ...ok, audio: real }), 'a clip from a real phone is accepted');
+  for (const bad of [
+    null, {}, { ...ok, audio: '' }, { ...ok, audio: 'not base64!!' }, { ...ok, audio: 'ab+/cd==' }, { ...ok, audio: 5 },
+    { ...ok, mime: 'text/html' }, { ...ok, mime: 'audio/x-wav' }, { ...ok, mime: undefined },
+    { ...ok, dur: 0 }, { ...ok, dur: -3 }, { ...ok, dur: NaN }, { ...ok, dur: 'a lot' }, { ...ok, dur: VOICE_MAX_SECONDS + 10 },
+    { ...ok, audio: 'A'.repeat(Math.ceil(VOICE_MAX_BYTES * 1.5 * 4 / 3) + 4) },
+  ]) assert.equal(checkVoice(bad), null, JSON.stringify(bad).slice(0, 80));
+});
+
+test('only small JPEG data URLs are accepted as photos', () => {
+  const jpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBD';
+  assert.ok(isPhoto(jpeg));
+  for (const bad of ['', null, 7, 'http://evil.test/x.jpg', 'data:image/svg+xml;base64,PHN2Zz4=', 'data:image/png;base64,iVBORw0KGgo=',
+    'data:image/jpeg;base64,<script>', 'javascript:alert(1)', jpeg + '"onerror="x', 'data:image/jpeg;base64,' + 'A'.repeat(PHOTO_MAX_CHARS)]) {
+    assert.equal(isPhoto(bad), false, String(bad).slice(0, 60));
+  }
+});
+
+test('the recorder picks the first format the phone can make', () => {
+  assert.equal(pickMime((m) => m === 'audio/webm'), 'audio/webm');
+  assert.equal(pickMime((m) => m === 'audio/mp4'), 'audio/mp4', 'iPhones record mp4');
+  assert.equal(pickMime(() => true), 'audio/webm;codecs=opus');
+  assert.equal(pickMime(() => false), '');
+});
+
+test('durations read like a clock', () => {
+  assert.deepEqual([0, 4, 59.6, 61, 600].map(formatDuration), ['0:00', '0:04', '1:00', '1:01', '10:00']);
 });

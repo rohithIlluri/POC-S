@@ -3,5 +3,5 @@ package web
 
 import "embed"
 
-//go:embed index.html style.css app.js sw.js crypto.js game.js career.js geo.js manifest.json icon.svg icon-192.png icon-512.png apple-touch-icon.png
+//go:embed index.html style.css app.js sw.js crypto.js game.js career.js media.js geo.js manifest.json icon.svg icon-192.png icon-512.png apple-touch-icon.png
 var FS embed.FS

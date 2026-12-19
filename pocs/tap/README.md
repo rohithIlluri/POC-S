@@ -1,8 +1,8 @@
 # Tap
 
-See who's around you right now, say hi, and chat. If you both press
-**Connect**, you keep each other. Name only, no photos, no account, and
-**nothing is stored on our end**.
+See who's around you right now and send a connect request. If they accept,
+you're connected and can chat by text or voice. No account, an optional photo
+that only your connections see, and **nothing is stored on our end**.
 
 Live: https://poc-s-dusky.vercel.app
 
@@ -10,18 +10,20 @@ Live: https://poc-s-dusky.vercel.app
 
 1. **Open Tap.** Type your first name, confirm you're 18 or older. That's it.
 2. **Turn on the radar.** People within about 100 m who have Tap open appear
-   as blips: closer in for "Right here", further out for "Nearby". They see
-   your first name. Nothing else.
-3. **Say hi.** Tap a blip (or the list). They get a request and can Chat or
-   decline.
-4. **Chat.** Text only, until one of you leaves. Icebreakers get it started.
-   Links are blocked until you're connected.
-5. **Connect.** If you both press Connect, they move to your People and you
-   can keep talking. A full-screen moment shows what it did in this week's
-   **Outbreak**.
+   as blips: closer in for "Right here", further out for "Nearby". In a
+   crowd you see the nearest 30, and a count of the rest. They see your
+   first name and initial. Nothing else, never your photo.
+3. **Connect.** Tap a blip (or the list) to send a connect request. They can
+   accept or decline. Nobody can message you until you accept.
+4. **Chat.** Once accepted you're connected: they're in your People, and you
+   can send text or voice messages (up to 30 seconds). A full-screen moment
+   shows what connecting did in this week's **Outbreak**.
+5. **Photo (optional).** Add one on the You screen. It's cut to a small
+   square on your phone (which also removes where and when it was taken) and
+   sent, sealed, only to people you're connected with.
 
 Add it to your home screen and it opens full screen like an app. While Tap is
-open in the background, it can notify you of new hellos and messages.
+open in the background, it can notify you of new requests and messages.
 
 Outbreak is the game in the background. Every phone is human (coral),
 zombie (acid lime) or immune (cyan), and your side colours the whole app.
@@ -58,13 +60,14 @@ Everything lives on the phone, in the browser's IndexedDB:
 - chats and People
 - blocks
 - the Outbreak side, secret role, rank, streak and badges
+- voice clips and photos
 
 The server is a switchboard and only ever holds short-lived rows:
 
 | What | Held for | Why |
 |---|---|---|
 | Radar presence: device key, first name, geohash-8 cell | 30 s after the last ping, or until the radar is turned off | so people nearby can see you |
-| Sealed messages | until delivered, then emptied; deleted after 10 min | so a message can wait for the other phone's next poll |
+| Sealed messages (text, voice, photos) | until delivered, then emptied; deleted after 10 min | so a message can wait for the other phone's next poll |
 | Reports: reporter and reported device | 24 h | 3 reports hide a phone for a day |
 
 Rows stop being visible the moment they expire. They are physically erased
@@ -112,9 +115,9 @@ Every `/v1` request is signed as described above, and responses are
 
 | Request | Body | Answer |
 |---|---|---|
-| `POST /v1/radar` | `{ name, geohash, box_key, bind }` | `{ people: [{ device, name, sign_key, box_key, bind, near }] }`, closest first |
+| `POST /v1/radar` | `{ name, geohash, box_key, bind }` | `{ people: [{ device, name, sign_key, box_key, bind, near }], more }`: the nearest 30, closest first; `more` counts the rest |
 | `DELETE /v1/radar` | | turns your radar off now |
-| `POST /v1/send` | `{ to, payload }` (≤ 12 KB, sealed) | `{}`; 60 a minute |
+| `POST /v1/send` | `{ to, payload }` (≤ 96 KB, sealed; room for a 30-second voice clip) | `{}`; 60 a minute |
 | `POST /v1/inbox` | | `{ mail: [{ from, from_key, payload, at }] }`, each delivered once |
 | `POST /v1/report` | `{ about }` | `{}` |
 | `GET /healthz` | | `{ "status": "ok", "store": "postgres" }` (or `"memory"`) |

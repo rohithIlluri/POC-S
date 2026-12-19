@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -377,5 +378,77 @@ func TestARetriedInboxDoesNotRepeatMail(t *testing.T) {
 	got := newPhone(t, ts, "Ben").inbox()
 	if len(got) != 1 {
 		t.Fatalf("one letter was waiting; the reply has %d", len(got))
+	}
+}
+
+// A crowd in one place: each radar lists the nearest 30, counts the rest, and
+// never lists the phone itself.
+func TestRadarCapsAtTheNearest30(t *testing.T) {
+	ts := newServer(t, &clock{}, nil)
+	const crowd = 120
+	phones := make([]*phone, crowd)
+	for i := range phones {
+		phones[i] = newPhone(t, ts, fmt.Sprintf("P%d", i))
+		phones[i].radar("9yzgez3k")
+	}
+	for _, p := range phones[:10] {
+		var v struct {
+			People []person
+			More   int
+		}
+		if err := p.do("POST", "/v1/radar", map[string]string{"name": p.name, "geohash": "9yzgez3k", "box_key": p.box, "bind": p.bind}, &v); err != nil {
+			t.Fatal(err)
+		}
+		if len(v.People) != 30 || v.More != crowd-1-30 {
+			t.Fatalf("%s sees %d and %d more; want 30 and %d more", p.name, len(v.People), v.More, crowd-1-30)
+		}
+		if find(v.People, p) != nil {
+			t.Fatalf("%s sees themselves", p.name)
+		}
+	}
+}
+
+func TestTheNearestAreTheOnesListed(t *testing.T) {
+	ts := newServer(t, &clock{}, func(c *relay.Config) { c.RadarMax = 2 })
+	me := newPhone(t, ts, "Me")
+	near, mid, far := newPhone(t, ts, "Near"), newPhone(t, ts, "Mid"), newPhone(t, ts, "Far")
+	far.radar("9yzgez3x") // a few cells away
+	mid.radar("9yzgez3m")
+	near.radar("9yzgez3k")
+	got := me.radar("9yzgez3k")
+	if len(got) != 2 || got[0].Name != "Near" {
+		t.Fatalf("want the 2 nearest, closest first; got %+v", got)
+	}
+}
+
+func TestAVoiceMessageFitsButAnythingBiggerIsRefused(t *testing.T) {
+	ts := newServer(t, &clock{}, nil)
+	a, b := newPhone(t, ts, "Ada"), newPhone(t, ts, "Ben")
+	big := strings.Repeat("A", 80<<10) // a sealed 30-second clip is about this big
+	if err := a.do("POST", "/v1/send", map[string]string{"to": b.device, "payload": big}, nil); err != nil {
+		t.Fatalf("a voice-sized envelope should be accepted: %v", err)
+	}
+	if got := b.inbox(); len(got) != 1 || len(got[0].Payload) != len(big) {
+		t.Fatalf("it should arrive whole; got %d envelopes", len(got))
+	}
+	err := a.do("POST", "/v1/send", map[string]string{"to": b.device, "payload": strings.Repeat("A", 100<<10)}, nil)
+	if err == nil {
+		t.Fatal("an envelope over the limit must be refused")
+	}
+}
+
+func TestMicrophoneAndMediaAreAllowedOnlyForThisSite(t *testing.T) {
+	ts := newServer(t, &clock{}, nil)
+	res, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	pp, csp := res.Header.Get("Permissions-Policy"), res.Header.Get("Content-Security-Policy")
+	if !strings.Contains(pp, "microphone=(self)") || !strings.Contains(pp, "camera=()") {
+		t.Fatalf("permissions policy: %s", pp)
+	}
+	if !strings.Contains(csp, "media-src 'self' blob:") || strings.Contains(csp, "unsafe-") {
+		t.Fatalf("csp: %s", csp)
 	}
 }

@@ -328,3 +328,27 @@ button.row:active { background: var(--surface); }
 .b-hint { font-size: 11px; color: var(--faint); line-height: 1.25; }
 .moment-xp { font-size: 22px; font-weight: 800; color: var(--side); margin: 18px 0 0; }
 .moment-extras { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; font-size: 14px; font-weight: 650; color: var(--muted); text-align: center; }
+.radar-more { text-align: center; color: var(--faint); font-size: 13px; margin: 2px 0 10px; }
+.connect-bar { gap: 8px; }
+
+/* ---- voice messages and photos ---- */
+.avatar { overflow: hidden; }
+.avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.photo-btn { background: none; border: 0; padding: 0; color: inherit; display: grid; justify-items: center; gap: 8px; margin: 0 auto; cursor: pointer; }
+.photo-add { font-size: 13px; font-weight: 650; color: var(--side); }
+.mic { width: 48px; height: 48px; flex: none; border: 0; border-radius: 50%; background: var(--raised); color: var(--text, #fff); display: grid; place-items: center; }
+.mic svg { width: 22px; height: 22px; stroke-width: 2; }
+.mic:disabled { opacity: 0.25; }
+.composer.recording { align-items: center; }
+.rec-info { flex: 1; display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; padding: 0 8px; }
+.rec-max { color: var(--faint); font-weight: 500; }
+.rec-dot { width: 10px; height: 10px; border-radius: 50%; background: #ff453a; animation: recpulse 1s ease-in-out infinite; }
+@keyframes recpulse { 50% { opacity: 0.25; } }
+.bubble.voice { display: flex; align-items: center; gap: 10px; min-width: 190px; padding: 8px 14px 8px 8px; }
+.vplay { width: 36px; height: 36px; flex: none; border: 0; border-radius: 50%; background: rgba(255,255,255,0.14); color: inherit; display: grid; place-items: center; }
+.bubble.mine .vplay { background: rgba(0,0,0,0.18); }
+.vplay svg { width: 18px; height: 18px; stroke-width: 2.4; fill: currentColor; }
+.vbar { flex: 1; height: 4px; border-radius: 99px; background: rgba(255,255,255,0.22); overflow: hidden; }
+.bubble.mine .vbar { background: rgba(0,0,0,0.2); }
+.vbar i { display: block; height: 100%; width: 0; background: currentColor; }
+.vdur { font-size: 13px; font-variant-numeric: tabular-nums; opacity: 0.8; }
