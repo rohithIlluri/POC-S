@@ -68,3 +68,46 @@ jobs:
           node-version: 22.x
       - name: phone-side keys, sealing, geohash and Outbreak rules
         run: node --test web/tap.test.mjs
+
+  e2e:
+    # Real browsers, two server instances sharing one Postgres, and a look
+    # inside the database after every step. About five minutes.
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tap_e2e
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: pocs/tap/go.mod
+          cache-dependency-path: pocs/tap/go.sum
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+      - name: browser (Playwright + Chromium)
+        run: |
+          npm install --no-save --no-package-lock --prefix e2e playwright
+          npx --prefix e2e playwright install --with-deps chromium
+      - name: end-to-end suite
+        env:
+          TAP_E2E_PG: postgres://postgres:postgres@localhost:5432/tap_e2e?sslmode=disable
+          TAP_E2E_OUT: ${{ runner.temp }}/tap-e2e
+        run: e2e/run.sh
+      - name: failure screenshots and results
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: tap-e2e-output
+          path: ${{ runner.temp }}/tap-e2e
+          retention-days: 7

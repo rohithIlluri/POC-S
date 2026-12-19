@@ -3,7 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { geohash } from './geo.js';
 import { newIdentity, deviceId, seal, open, signRequest, verifyText, b64 } from './crypto.js';
-import { isoWeek, outcome, meet, freshGame, thisWeek, startingSide } from './game.js';
+import { isoWeek, outcome, meet, freshGame, thisWeek, startingSide, startingRole } from './game.js';
+import { freshCareer, rankOf, record, todaysDare, dareInfo, dayKey, streakNow, DARES, BADGES, RANKS } from './career.js';
 
 test('geohash matches the reference', () => {
   assert.equal(geohash(42.6, -5.6, 5), 'ezs42');
@@ -89,4 +90,226 @@ test('three allies make a human immune; immune cures zombies', () => {
   const z = meet(freshGame('2026-W50', 'human'), 'human', { device: 'Zed', name: 'Zed', side: 'zombie' });
   assert.equal(z.game.side, 'zombie');
   assert.equal(z.kind, 'bitten');
+});
+
+// ---- Outbreak: properties that must hold for any play ----
+
+const SIDES_ALL = ['human', 'zombie', 'immune'];
+
+test('rules are the same on both phones: a bite is never one-sided, a cure never one-sided', () => {
+  for (const a of SIDES_ALL) for (const b of SIDES_ALL) {
+    const x = outcome(a, b), y = outcome(b, a);
+    if (x.kind === 'bitten') assert.equal(y.kind, 'bite', `${a}/${b}`);
+    if (x.kind === 'bite') assert.equal(y.kind, 'bitten', `${a}/${b}`);
+    if (x.kind === 'cured') assert.equal(y.kind, 'cure', `${a}/${b}`);
+    if (x.kind === 'cure') assert.equal(y.kind, 'cured', `${a}/${b}`);
+  }
+});
+
+test('nobody ever loses immunity, and only a bite makes a zombie', () => {
+  for (const b of SIDES_ALL) {
+    assert.equal(outcome('immune', b).side, 'immune');
+    if (outcome('human', b).side === 'zombie') assert.equal(b, 'zombie');
+  }
+});
+
+test('a random week of connections keeps the game consistent', () => {
+  let seed = 12345;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  for (let run = 0; run < 200; run++) {
+    let g = freshGame('2026-W50', SIDES_ALL[Math.floor(rnd() * 3)]);
+    for (let i = 0; i < 60; i++) {
+      const them = { device: `d${Math.floor(rnd() * 12)}`, name: 'X', side: SIDES_ALL[Math.floor(rnd() * 3)] };
+      const before = g;
+      g = meet(g, g.side, them).game;
+      assert.ok(SIDES_ALL.includes(g.side));
+      assert.ok(g.allies.length === new Set(g.allies).size, 'an ally counts once');
+      assert.ok(g.log.length <= 50);
+      if (before.side === 'immune') assert.equal(g.side, 'immune');
+      assert.ok(g.bites >= before.bites && g.cures >= before.cures, 'counts never go down');
+    }
+  }
+});
+
+// ---- secret roles: Sleeper and Medic ----
+
+const STATES = [
+  { side: 'human', role: null }, { side: 'human', role: 'sleeper' }, { side: 'human', role: 'medic' },
+  { side: 'zombie', role: null }, { side: 'immune', role: null },
+];
+const name = (x) => `${x.side}${x.role ? '/' + x.role : ''}`;
+
+test('both phones agree on every one of the 25 pairings, roles included', () => {
+  const partner = { bitten: 'bite', bite: 'bitten', cured: 'cure', cure: 'cured', ally: 'ally', horde: 'horde' };
+  for (const a of STATES) for (const b of STATES) {
+    const x = outcome(a, b), y = outcome(b, a);
+    assert.equal(y.kind, partner[x.kind], `${name(a)} meets ${name(b)}: ${x.kind} vs ${y.kind}`);
+    if (x.kind === 'bitten') assert.equal(x.side, 'zombie');
+    if (x.kind === 'cured') assert.equal(x.side, 'immune');
+    // what I learn about them is exactly what they are
+    if (['bitten', 'cure', 'horde'].includes(x.kind)) assert.equal(!!x.exposed, b.role === 'sleeper', `${name(a)}/${name(b)} exposure`);
+  }
+});
+
+test('a Sleeper looks human, bites in secret and stays hidden', () => {
+  const sleeper = { side: 'human', role: 'sleeper' };
+  const bite = outcome(sleeper, { side: 'human', role: null });
+  assert.deepEqual([bite.kind, bite.side, bite.role], ['bite', 'human', 'sleeper']);
+  const victim = outcome({ side: 'human', role: null }, sleeper);
+  assert.deepEqual([victim.kind, victim.side, victim.exposed], ['bitten', 'zombie', true], 'only the person bitten finds out');
+  const g = meet(freshGame('2026-W50', 'human', 'sleeper'), sleeper, { device: 'x', name: 'Xan', side: 'human' });
+  assert.equal(g.game.role, 'sleeper', 'still a Sleeper afterwards');
+  assert.equal(g.game.side, 'human', 'and still shown as human');
+  assert.equal(g.game.bites, 1);
+  assert.match(g.text, /never saw it coming/);
+});
+
+test('a cured Sleeper is exposed and immune; fellow Sleepers and zombies recognise each other', () => {
+  const sleeper = { side: 'human', role: 'sleeper' };
+  const cured = outcome(sleeper, { side: 'immune', role: null });
+  assert.deepEqual([cured.kind, cured.side, cured.role, cured.exposed], ['cured', 'immune', null, true]);
+  assert.equal(outcome(sleeper, { side: 'human', role: 'medic' }).kind, 'cured');
+  assert.equal(outcome(sleeper, sleeper).kind, 'horde');
+  assert.equal(outcome({ side: 'zombie', role: null }, sleeper).exposed, true);
+});
+
+test('a Medic has one dose: the first zombie or Sleeper is cured, the Medic is safe, the dose is spent', () => {
+  const medic = { side: 'human', role: 'medic' };
+  assert.equal(outcome(medic, { side: 'human', role: null }).role, 'medic', 'meeting humans keeps the dose');
+  for (const them of [{ side: 'zombie', role: null }, { side: 'human', role: 'sleeper' }]) {
+    const o = outcome(medic, them);
+    assert.deepEqual([o.kind, o.side, o.role, o.spent], ['cure', 'human', null, true]);
+    assert.equal(outcome(them, medic).kind, 'cured');
+  }
+  let g = freshGame('2026-W50', 'human', 'medic');
+  g = meet(g, medic, { device: 'z', name: 'Zed', side: 'zombie' }).game;
+  assert.equal(g.side, 'human');
+  assert.equal(g.role, null);
+  assert.equal(g.cures, 1);
+  g = meet(g, { side: 'human', role: null }, { device: 'z2', name: 'Zia', side: 'zombie' }).game;
+  assert.equal(g.side, 'zombie', 'the dose is gone: the next zombie bites');
+});
+
+test('roles are handed out by hash: fixed for the week, about 7% each, never to patient zero', async () => {
+  const counts = { sleeper: 0, medic: 0, none: 0 };
+  for (let i = 0; i < 3000; i++) counts[(await startingRole('2026-W50', `phone-${i}`, 'human')) || 'none']++;
+  assert.ok(counts.sleeper > 150 && counts.sleeper < 280, JSON.stringify(counts));
+  assert.ok(counts.medic > 150 && counts.medic < 280, JSON.stringify(counts));
+  assert.equal(await startingRole('2026-W50', 'x', 'human'), await startingRole('2026-W50', 'x', 'human'));
+  assert.equal(await startingRole('2026-W50', 'x', 'zombie'), null);
+  const g = await thisWeek(null, 'phone-3', new Date(2026, 11, 12));
+  assert.ok('role' in g && g.exposed === 0);
+});
+
+test('old phones that send only a side still play', () => {
+  assert.equal(outcome('human', 'zombie').kind, 'bitten');
+  assert.equal(meet(freshGame('w', 'human'), 'human', { device: 'a', name: 'A', side: 'human', role: 'nonsense' }).kind, 'ally');
+});
+
+test('random weeks with roles keep every invariant', () => {
+  let seed = 99;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  const pick = () => STATES[Math.floor(rnd() * STATES.length)];
+  for (let run = 0; run < 300; run++) {
+    const st = pick();
+    let g = { ...freshGame('w', st.side, st.role) };
+    for (let i = 0; i < 40; i++) {
+      const them = { ...pick(), device: `d${Math.floor(rnd() * 10)}`, name: 'X' };
+      const before = g;
+      g = meet(g, { side: g.side, role: g.role }, them).game;
+      assert.ok(['human', 'zombie', 'immune'].includes(g.side));
+      assert.ok(g.role === null || (g.side === 'human' && ['sleeper', 'medic'].includes(g.role)), `role only on humans: ${g.side}/${g.role}`);
+      if (before.side === 'immune') assert.equal(g.side, 'immune');
+      if (before.role !== 'sleeper' && g.role === 'sleeper') assert.fail('nobody becomes a Sleeper mid-week');
+    }
+  }
+});
+
+// ---- progression: ranks, streaks, dares, badges ----
+
+const NOON = (d) => new Date(2026, 11, d, 12);
+
+test('ranks climb with XP and report how far to the next', () => {
+  assert.equal(rankOf(0).name, 'Rookie');
+  assert.equal(rankOf(59).name, 'Rookie');
+  assert.equal(rankOf(60).name, 'Drifter');
+  assert.equal(rankOf(30).pct, 50);
+  assert.equal(rankOf(30).toNext, 30);
+  assert.equal(rankOf(99999).name, 'Legend');
+  assert.equal(rankOf(99999).next, null);
+  assert.deepEqual(RANKS.map((r) => r[0]), [...RANKS.map((r) => r[0])].sort((a, b) => a - b));
+});
+
+test('each day gets one dare that can always be done, and it is stable', async () => {
+  for (const side of ['human', 'zombie', 'immune']) {
+    for (let i = 0; i < 40; i++) {
+      const c = await todaysDare(freshCareer(), side, `phone-${i}`, NOON(14));
+      const d = DARES.find((x) => x.id === c.dare.id);
+      assert.ok(!d.sides || d.sides.includes(side), `${side} was given "${d.text}"`);
+      assert.equal(await todaysDare(c, side, `phone-${i}`, NOON(14)), c, 'same day, same dare');
+    }
+  }
+  const ids = new Set();
+  for (let day = 1; day <= 28; day++) ids.add((await todaysDare(freshCareer(), 'human', 'phone-1', NOON(day))).dare.id);
+  assert.ok(ids.size >= 3, 'the dare changes from day to day');
+});
+
+test('finishing the dare earns XP and a streak; a missed day breaks it', async () => {
+  const meetEv = { type: 'meet', kind: 'ally' };
+  let c = await todaysDare(freshCareer(), 'human', 'p', NOON(14));
+  c.dare = { day: dayKey(NOON(14)), id: 'connect1', have: 0, done: false };
+  let r = record(c, meetEv, NOON(14));
+  assert.ok(r.dareDone);
+  assert.equal(r.career.streak, 1);
+  assert.equal(r.career.xp, 10 + 10 + 40, 'connect + ally + dare');
+  assert.equal(record(r.career, meetEv, NOON(14)).dareDone, false, 'the dare pays once a day');
+  // next day: streak grows
+  c = { ...r.career, dare: { day: dayKey(NOON(15)), id: 'connect1', have: 0, done: false } };
+  r = record(c, meetEv, NOON(15));
+  assert.equal(r.career.streak, 2);
+  assert.equal(streakNow(r.career, NOON(15)), 2);
+  assert.equal(streakNow(r.career, NOON(16)), 2, 'still alive until the end of tomorrow');
+  assert.equal(streakNow(r.career, NOON(17)), 0, 'a missed day ends it');
+  // skip a day: back to 1, but the best is remembered
+  c = { ...r.career, dare: { day: dayKey(NOON(18)), id: 'connect1', have: 0, done: false } };
+  r = record(c, meetEv, NOON(18));
+  assert.equal(r.career.streak, 1);
+  assert.equal(r.career.best, 2);
+});
+
+test('multi-step dares count up, and yesterday’s dare cannot be finished today', () => {
+  let c = { ...freshCareer(), dare: { day: dayKey(NOON(14)), id: 'hi3', have: 0, done: false } };
+  c = record(record(c, { type: 'hi' }, NOON(14)).career, { type: 'hi' }, NOON(14)).career;
+  assert.equal(c.dare.have, 2);
+  assert.equal(c.dare.done, false);
+  const done = record(c, { type: 'hi' }, NOON(14));
+  assert.ok(done.dareDone);
+  const stale = record({ ...freshCareer(), dare: { day: dayKey(NOON(13)), id: 'hi3', have: 2, done: false } }, { type: 'hi' }, NOON(14));
+  assert.equal(stale.dareDone, false);
+});
+
+test('bites, cures, unmasking and surviving earn XP and unlock badges once', () => {
+  let c = freshCareer();
+  let r = record(c, { type: 'meet', kind: 'bite', myRole: 'sleeper' });
+  assert.deepEqual(r.unlocked.map((b) => b.id).sort(), ['bite', 'first']);
+  assert.equal(r.career.totals.sleeperBites, 1);
+  r = record(r.career, { type: 'meet', kind: 'bitten', exposed: true });
+  assert.ok(r.unlocked.some((b) => b.id === 'unmasked'));
+  assert.ok(r.gains.some((g) => g.why === 'Sleeper unmasked' && g.xp === 20));
+  assert.equal(record(r.career, { type: 'meet', kind: 'bitten', exposed: true }).unlocked.length, 0, 'a badge is only unlocked once');
+  r = record(r.career, { type: 'meet', kind: 'cure', spent: true });
+  assert.ok(['cure', 'oath'].every((id) => r.career.badges.includes(id)));
+  r = record(r.career, { type: 'week', side: 'immune', played: true });
+  assert.ok(r.career.badges.includes('survivor'));
+  assert.equal(record(freshCareer(), { type: 'week', side: 'zombie', played: true }).career.totals.weeksSurvived, 0);
+  assert.equal(record(freshCareer(), { type: 'week', side: 'human', played: false }).career.totals.weeksSurvived, 0, 'sitting out a week is not surviving it');
+});
+
+test('a rank-up is reported, and every badge can be earned', () => {
+  const r = record({ ...freshCareer(), xp: 55 }, { type: 'meet', kind: 'ally' });
+  assert.equal(r.rankUp, 'Drifter');
+  assert.equal(record(freshCareer(), { type: 'meet', kind: 'ally' }).rankUp, null);
+  const c = { ...freshCareer(), best: 7, totals: { connects: 25, bites: 10, cures: 10, sleeperBites: 3, exposed: 1, immune: 1, weeksSurvived: 1, doses: 1 } };
+  assert.equal(BADGES.filter((b) => !b.test(c)).length, 0);
+  assert.equal(new Set(BADGES.map((b) => b.id)).size, BADGES.length, 'unique ids');
 });

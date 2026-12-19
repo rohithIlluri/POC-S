@@ -32,6 +32,24 @@ zombie (acid lime) or immune (cyan), and your side colours the whole app.
 It starts over every Monday, and one phone in ten starts the week as a
 zombie.
 
+**Secret roles** make it a game of who you can trust. They are handed out by a
+hash of the week and the phone, so nobody picks and nobody can tell:
+- A **Sleeper** (about 7% of phones) is a zombie that looks human to everyone.
+  It bites in secret. Only the person it bites finds out, and only an immune
+  person or a Medic can cure and expose it.
+- A **Medic** (about 7%) has one dose: the first zombie or Sleeper they connect
+  with is cured and the Medic is safe from that bite. Then they are an ordinary
+  human.
+
+**Progression** is what makes you come back, and it survives the weekly reset:
+- XP and a **rank**: Rookie, Drifter, Scout, Ranger, Hunter, Legend.
+- A **daily dare** (one a day, always doable on your current side) and a
+  **streak** of days you finished it.
+- **Badges**, with the locked ones showing only a hint.
+
+All of it is worked out on the phone, from the same rules on both sides.
+Nothing about it reaches the server (the end-to-end suite checks).
+
 ## Nothing stored
 
 Everything lives on the phone, in the browser's IndexedDB:
@@ -39,7 +57,7 @@ Everything lives on the phone, in the browser's IndexedDB:
 - the name
 - chats and People
 - blocks
-- the Outbreak side
+- the Outbreak side, secret role, rank, streak and badges
 
 The server is a switchboard and only ever holds short-lived rows:
 
@@ -148,12 +166,20 @@ web                      the app: app.js (screens), crypto.js, game.js, geo.js, 
 
 ## Tests
 
+One command runs them all:
+
 ```sh
-go test -race ./...                                   # in-memory
-TAP_TEST_PG=postgres://… go test -race -count=1 ./... # and Postgres
-node --test web/tap.test.mjs                          # keys, sealing, geohash, Outbreak
+./test.sh          # fast, about 20 s: gofmt, vet, Go tests (race detector), phone-side tests
+./test.sh pg       # + the Go tests on Postgres        (set TAP_TEST_PG)
+./test.sh all      # + the browser suite, about 5 min  (also set TAP_E2E_PG)
 ```
 
-`e2e/run.sh` plays every scenario in real browsers against two servers
-sharing Postgres and checks the database after each step. See
-`e2e/README.md`.
+| Layer | What it proves | Where |
+| --- | --- | --- |
+| Store contract | memory and Postgres behave the same; mail is emptied on delivery; concurrent senders and pollers deliver every envelope exactly once; eight instances can migrate at once | `backend/internal/store` |
+| Switchboard | signed requests, radar, mail, rate limits, reports, security headers, ETags, a retried transaction never repeats mail | `backend/internal/relay` |
+| Phone | keys, sealing, signing, geohash, and Outbreak rules, including properties that must hold across thousands of random connections | `web/tap.test.mjs` |
+| End to end | everything above in real browsers against two servers and one Postgres, with a look inside the database after every step | `e2e/` |
+
+CI runs all four on every change to Tap (`.github/workflows/ci-tap.yml`).
+See `e2e/README.md` for the browser suite.

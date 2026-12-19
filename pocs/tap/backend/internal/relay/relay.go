@@ -270,6 +270,7 @@ type delivered struct {
 func (s *Server) handleInbox(w http.ResponseWriter, _ *http.Request, c caller) {
 	out := []delivered{}
 	err := s.st.Tx(func(tx store.Tx) error {
+		out = out[:0] // a retried transaction starts over; keep nothing from the failed try
 		for _, m := range tx.TakeMail(c.device) {
 			out = append(out, delivered{From: m.From, FromKey: m.FromKey, Payload: m.Payload, At: m.CreatedAt})
 		}

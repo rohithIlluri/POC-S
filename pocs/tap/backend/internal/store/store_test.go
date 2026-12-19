@@ -1,6 +1,8 @@
 package store_test
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -86,4 +88,82 @@ func TestReports(t *testing.T) {
 			t.Fatalf("after 24 h only the refreshed report stays: %d", n)
 		}
 	})
+}
+
+// Many phones sending to one phone while it polls: every envelope is
+// delivered exactly once, never twice and never lost.
+func TestMailUnderConcurrencyIsDeliveredExactlyOnce(t *testing.T) {
+	st := storetest.New(t)
+	const senders, each = 8, 15
+	var wg sync.WaitGroup
+	for s := 0; s < senders; s++ {
+		wg.Add(1)
+		go func(s int) {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				err := st.Tx(func(x store.Tx) error {
+					x.PutMail(store.Mail{To: "b", From: fmt.Sprintf("s%d", s), FromKey: "k", Payload: fmt.Sprintf("%d-%d", s, i), CreatedAt: t0})
+					return nil
+				})
+				if err != nil {
+					t.Errorf("send: %v", err)
+				}
+			}
+		}(s)
+	}
+	var mu sync.Mutex
+	got := map[string]int{}
+	stop := make(chan struct{})
+	var pollers sync.WaitGroup
+	for p := 0; p < 3; p++ { // three tabs' worth of polling
+		pollers.Add(1)
+		go func() {
+			defer pollers.Done()
+			for {
+				var taken []string
+				err := st.Tx(func(x store.Tx) error {
+					taken = taken[:0] // a retried transaction starts over
+					for _, m := range x.TakeMail("b") {
+						taken = append(taken, m.Payload)
+					}
+					return nil
+				})
+				if err == nil { // count only what was committed
+					mu.Lock()
+					for _, k := range taken {
+						got[k]++
+					}
+					mu.Unlock()
+				}
+				select {
+				case <-stop:
+					return
+				case <-time.After(2 * time.Millisecond):
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	time.Sleep(100 * time.Millisecond)
+	close(stop)
+	pollers.Wait()
+	var last []string
+	_ = st.Tx(func(x store.Tx) error { // one last sweep
+		last = last[:0]
+		for _, m := range x.TakeMail("b") {
+			last = append(last, m.Payload)
+		}
+		return nil
+	})
+	for _, k := range last {
+		got[k]++
+	}
+	if len(got) != senders*each {
+		t.Fatalf("%s: delivered %d of %d", storetest.Kind(), len(got), senders*each)
+	}
+	for k, n := range got {
+		if n != 1 {
+			t.Fatalf("%s: %s delivered %d times", storetest.Kind(), k, n)
+		}
+	}
 }

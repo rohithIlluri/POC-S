@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/rohithIlluri/POC-S/pocs/tap/backend/internal/relay"
+	"github.com/rohithIlluri/POC-S/pocs/tap/backend/internal/store"
 	"github.com/rohithIlluri/POC-S/pocs/tap/backend/internal/store/storetest"
 	"github.com/rohithIlluri/POC-S/pocs/tap/geo"
 )
@@ -349,5 +350,32 @@ func TestAppFilesRevalidateWithETag(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != 304 {
 		t.Fatalf("unchanged file: want 304, got %d", res.StatusCode)
+	}
+}
+
+// twice is a store whose transactions run, fail to commit and run again, the
+// way Postgres retries on a serialization conflict. A letter is waiting each time.
+type twice struct{}
+
+type oneLetter struct{ store.Tx }
+
+func (oneLetter) TakeMail(string) []store.Mail {
+	return []store.Mail{{From: "a", FromKey: "k", Payload: "hello", CreatedAt: time.Unix(0, 0)}}
+}
+
+func (oneLetter) Forget(_, _, _ time.Time) {}
+
+func (twice) Tx(fn func(store.Tx) error) error {
+	_ = fn(oneLetter{}) // the first try; its result is thrown away
+	return fn(oneLetter{})
+}
+
+func TestARetriedInboxDoesNotRepeatMail(t *testing.T) {
+	cfg := relay.DefaultConfig()
+	ts := httptest.NewServer(relay.New(cfg, twice{}))
+	defer ts.Close()
+	got := newPhone(t, ts, "Ben").inbox()
+	if len(got) != 1 {
+		t.Fatalf("one letter was waiting; the reply has %d", len(got))
 	}
 }

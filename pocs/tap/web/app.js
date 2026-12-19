@@ -10,7 +10,8 @@
 // location: a geohash-8 cell (about 38 x 19 m). Your coordinates never
 // leave the phone; others only see "here" or "nearby".
 import { newIdentity, signRequest, seal, open, deviceId, verifyText, b64 } from './crypto.js';
-import { thisWeek, meet, SIDES, ALLIES_FOR_IMMUNITY } from './game.js';
+import { thisWeek, meet, SIDES, ROLES, ALLIES_FOR_IMMUNITY } from './game.js';
+import { freshCareer, rankOf, record, todaysDare, dareInfo, streakNow, BADGES, XP } from './career.js';
 import { geohash } from './geo.js';
 
 const RADAR_MS = 4000;
@@ -66,6 +67,8 @@ const S = {
   peers: {}, // device -> { device, name, signKey, boxKey, state, msgs, unread, myConnect, theirConnect, at, met }
   blocks: [],
   game: null,
+  career: null, // XP, streak, daily dare, badges: what stays when the week starts over
+  peek: false, // the secret role card is showing
   tab: 'radar',
   chat: null, // the device whose chat is open
   you: false, // the You screen is open
@@ -88,7 +91,7 @@ function save() {
 function saveNow() {
   clearTimeout(saveTimer);
   if (S.elsewhere || S.wiping) return Promise.resolve();
-  return store('data', { peers: S.peers, blocks: S.blocks, game: S.game }).catch(() => {});
+  return store('data', { peers: S.peers, blocks: S.blocks, game: S.game, career: S.career }).catch(() => {});
 }
 function changed() { save(); render(); }
 
@@ -370,7 +373,7 @@ async function handle(p, m, msg, box, now) {
     case 'connect':
       if (p?.state === 'connected') {
         // We're connected but they're still waiting: our Connect never reached them.
-        sendReliably(p, { t: 'connected', side: p.myConnect || S.game.side }).catch(() => {});
+        sendReliably(p, { t: 'connected', side: p.myConnect || S.game.side, role: p.myRole || null }).catch(() => {});
         return true;
       }
       if (p?.state !== 'chat') return false;
@@ -379,11 +382,13 @@ async function handle(p, m, msg, box, now) {
         notify(`${p.name} wants to connect`, 'Press Connect to keep each other.', p.device);
       }
       p.theirConnect = SIDES.includes(msg.side) ? msg.side : 'human';
+      p.theirRole = roleOf(p.theirConnect, msg.role);
       await maybeConnected(p);
       break;
     case 'connected': // the answer to a Connect that arrived after they'd connected
       if (p?.state !== 'chat' || !p.myConnect) return false;
       p.theirConnect = SIDES.includes(msg.side) ? msg.side : 'human';
+      p.theirRole = roleOf(p.theirConnect, msg.role);
       await maybeConnected(p);
       break;
     case 'leave':
@@ -423,6 +428,17 @@ function expireAsks() {
 
 // ---- what you can do ----
 
+// earn records something small that happened (the big one, connecting, is in
+// maybeConnected) and tells the person if it finished their dare.
+async function earn(ev) {
+  await refreshWeek();
+  const rec = record(S.career, ev);
+  S.career = rec.career;
+  if (rec.dareDone) toast(`Daily dare done. +${XP.dare} XP`);
+  else if (rec.unlocked.length) toast(`Badge: ${rec.unlocked[0].name}`);
+  changed();
+}
+
 async function sayHi(person) {
   askToNotify();
   const p = newPeer(person.device, person.name, person.sign_key, person.box_key, 'asked');
@@ -430,6 +446,7 @@ async function sayHi(person) {
   changed();
   try {
     await sendReliably(p, { t: 'hi', name: S.me.name });
+    await earn({ type: 'hi' });
   } catch (e) {
     delete S.peers[p.device];
     toast(problem(e));
@@ -477,14 +494,31 @@ async function say(p, text) {
   return true;
 }
 
+// refreshWeek makes sure this is this week's game. When a week ends, the
+// person is paid for surviving it, and the daily dare is picked for today.
+async function refreshWeek() {
+  const g = await thisWeek(S.game, S.me.device);
+  S.career ||= freshCareer();
+  if (g !== S.game) {
+    if (S.game) S.career = record(S.career, { type: 'week', side: S.game.side, played: S.game.log.length > 0 }).career;
+    S.game = g;
+  }
+  S.career = await todaysDare(S.career, S.game.side, S.me.device);
+  return g;
+}
+
+const roleOf = (side, role) => (side === 'human' && ROLES.includes(role) ? role : null);
+
 async function pressConnect(p) {
-  S.game = await thisWeek(S.game, S.me.device);
+  await refreshWeek();
   p.myConnect = S.game.side;
+  p.myRole = S.game.role || null;
   changed();
   try {
-    await sendReliably(p, { t: 'connect', side: p.myConnect });
+    await sendReliably(p, { t: 'connect', side: p.myConnect, role: p.myRole });
   } catch (e) {
     p.myConnect = null;
+    p.myRole = null;
     toast(problem(e));
     changed();
     return;
@@ -497,11 +531,17 @@ async function maybeConnected(p) {
   if (p.state !== 'chat' || !p.myConnect || !p.theirConnect) return;
   p.state = 'connected';
   p.met = Date.now();
-  S.game = await thisWeek(S.game, S.me.device);
-  const r = meet(S.game, p.myConnect, { device: p.device, name: p.name, side: p.theirConnect });
+  await refreshWeek();
+  const r = meet(S.game, { side: p.myConnect, role: p.myRole || null }, { device: p.device, name: p.name, side: p.theirConnect, role: p.theirRole || null });
   S.game = r.game;
+  const rec = record(S.career, { type: 'meet', kind: r.kind, exposed: r.exposed, spent: r.spent, myRole: r.myRole });
+  S.career = rec.career;
   p.msgs.push(sys(`You’re connected. ${r.text}`));
-  const moment = { kind: r.kind, text: r.text, name: p.name, side: S.game.side, allies: S.game.allies.length };
+  const moment = {
+    kind: r.kind, text: r.text, name: p.name, side: S.game.side, allies: S.game.allies.length,
+    exposed: r.exposed, spent: r.spent, myRole: r.myRole,
+    gains: rec.gains, unlocked: rec.unlocked.map((b) => b.name), rankUp: rec.rankUp, dareDone: rec.dareDone,
+  };
   S.moment = moment;
   setTimeout(() => { if (S.moment === moment) { S.moment = null; render(); } }, 5000);
   notify(`Connected with ${p.name}`, r.text, p.device);
@@ -697,6 +737,7 @@ function onboarding() {
       await store('me', me);
       S.me = me;
       S.game = await thisWeek(null, S.me.device);
+      S.career = await todaysDare(freshCareer(), S.game.side, S.me.device);
       save();
       inboxLoop();
       render();
@@ -928,12 +969,20 @@ function chatScreen(p) {
 }
 
 const MOMENTS = {
-  bitten: (m) => ['Bitten.', `${m.name} got you. You’re a zombie now. Go find humans.`],
-  bite: (m) => ['Got one.', `You bit ${m.name}.`],
-  cured: (m) => ['Cured.', `${m.name} cured you. Nothing can bite you now.`],
-  cure: (m) => ['Saved.', `You cured ${m.name}.`],
+  bitten: (m) => (m.exposed
+    ? ['Betrayed.', `${m.name} was a Sleeper. Nobody could have known. You’re a zombie now.`]
+    : ['Bitten.', `${m.name} got you. You’re a zombie now. Go find humans.`]),
+  bite: (m) => (m.myRole === 'sleeper'
+    ? ['Unseen.', `You bit ${m.name}. They never saw it coming, and you’re still hidden.`]
+    : ['Got one.', `You bit ${m.name}.`]),
+  cured: (m) => (m.myRole === 'sleeper'
+    ? ['Cover blown.', `${m.name} cured you. Everyone you meet from now on sees you’re immune.`]
+    : ['Cured.', `${m.name} cured you. Nothing can bite you now.`]),
+  cure: (m) => (m.spent
+    ? ['Dose used.', `You cured ${m.exposed ? `${m.name}, who was a Sleeper` : m.name}. Your dose is spent, so you’re an ordinary human again.`]
+    : ['Saved.', `You cured ${m.exposed ? `${m.name}, who was a Sleeper` : m.name}.`]),
   immune: () => ['Immune.', 'Three allies. Nothing can bite you now. Go cure some zombies.'],
-  horde: (m) => ['Horde.', `You and ${m.name}, both zombies.`],
+  horde: (m) => (m.exposed ? ['One of yours.', `${m.name} is a Sleeper. They look human to everyone but you.`] : ['Horde.', `You and ${m.name}, both zombies.`]),
   ally: (m) => (m.side === 'human'
     ? [`Ally ${m.allies} of ${ALLIES_FOR_IMMUNITY}`, `${m.name} has your back. ${ALLIES_FOR_IMMUNITY - m.allies} more and you’re immune.`]
     : ['Connected.', `You and ${m.name} keep each other now.`]),
@@ -943,10 +992,18 @@ function momentCard() {
   const m = S.moment;
   const [big, line] = MOMENTS[m.kind](m);
   const close = () => { S.moment = null; render(); };
+  const xp = (m.gains || []).reduce((n, g) => n + g.xp, 0);
+  const extras = [
+    m.dareDone ? 'Daily dare done' : null,
+    m.rankUp ? `Rank up: ${m.rankUp}` : null,
+    ...(m.unlocked || []).map((n) => `Badge: ${n}`),
+  ].filter(Boolean);
   return h('div', { class: 'moment', role: 'dialog', 'aria-label': big, onclick: close },
     h('p', { class: 'moment-kicker' }, `Connected with ${m.name}`),
     h('p', { class: 'moment-big' }, big),
     h('p', { class: 'moment-line' }, line),
+    xp ? h('p', { class: 'moment-xp' }, `+${xp} XP`) : null,
+    extras.length ? h('ul', { class: 'moment-extras' }, extras.map((x) => h('li', {}, x))) : null,
     h('p', { class: 'moment-tap' }, 'Tap to continue'));
 }
 
@@ -972,6 +1029,9 @@ function playScreen() {
   }[g.side];
   const pips = Array.from({ length: ALLIES_FOR_IMMUNITY }, (_, i) => h('i', { class: i < g.allies.length ? 'on' : '' }));
   return [
+    rankCard(),
+    dareCard(),
+    roleCard(g),
     h('div', { class: 'hero' },
       h('p', { class: 'kicker' }, `Outbreak · week ${weekNo}`),
       h('p', { class: 'state' }, sideName(g.side)),
@@ -985,12 +1045,70 @@ function playScreen() {
     g.log.length
       ? h('ol', { class: 'timeline' }, g.log.map((e) => h('li', { 'data-kind': e.kind }, h('span', {}, e.text), h('time', {}, when(e.at)))))
       : h('p', { class: 'sub' }, 'Nothing yet. Every connection this week counts.'),
+    badgeShelf(),
     h('div', { class: 'section' }, 'How it works'),
     h('ul', { class: 'rules' },
       h('li', { style: '--c:var(--zombie)' }, h('span', { class: 'dot' }), h('span', {}, h('b', {}, 'Zombies'), ' bite the humans they connect with.')),
       h('li', { style: '--c:var(--human)' }, h('span', { class: 'dot' }), h('span', {}, h('b', {}, 'Humans'), ` with ${ALLIES_FOR_IMMUNITY} allies become immune.`)),
       h('li', { style: '--c:var(--immune)' }, h('span', { class: 'dot' }), h('span', {}, h('b', {}, 'Immune'), ' people cure the zombies they connect with.'))),
-    h('p', { class: 'fine left' }, 'One phone in ten starts each week as a zombie. Your side lives on this phone only.'),
+    h('p', { class: 'fine left' }, 'One phone in ten starts each week as a zombie. Some phones also get a secret role. Your side, role and rank live on this phone only.'),
+  ];
+}
+
+// ---- progression ----
+
+function rankCard() {
+  const c = S.career || freshCareer();
+  const r = rankOf(c.xp);
+  const streak = streakNow(c);
+  return h('div', { class: 'rank', 'aria-label': `${r.name}, ${c.xp} XP` },
+    h('div', { class: 'rank-top' },
+      h('div', {}, h('p', { class: 'kicker' }, 'Your rank'), h('p', { class: 'rank-name' }, r.name)),
+      h('div', { class: `streak${streak ? ' lit' : ''}`, title: 'Days in a row you finished the daily dare' }, h('b', {}, streak), h('span', {}, streak === 1 ? 'day streak' : 'day streak'))),
+    h('div', { class: 'bar', role: 'progressbar', 'aria-valuenow': r.pct, 'aria-valuemin': 0, 'aria-valuemax': 100 }, h('i', { style: `width:${r.pct}%` })),
+    h('p', { class: 'fine left' }, r.next ? `${c.xp} XP · ${r.toNext} to ${r.next}` : `${c.xp} XP · top rank`));
+}
+
+function dareCard() {
+  const d = S.career && dareInfo(S.career);
+  if (!d) return null;
+  const pips = Array.from({ length: d.need }, (_, i) => h('i', { class: i < d.have ? 'on' : '' }));
+  return h('div', { class: `dare${d.done ? ' done' : ''}` },
+    h('div', {}, h('p', { class: 'kicker' }, 'Today’s dare'), h('p', { class: 'dare-text' }, d.text)),
+    d.done
+      ? h('span', { class: 'dare-xp' }, 'Done')
+      : h('div', { class: 'dare-right' }, h('span', { class: 'dare-xp' }, `+${XP.dare} XP`), d.need > 1 ? h('div', { class: 'pips small' }, pips) : null));
+}
+
+const ROLE_TEXT = {
+  sleeper: ['Sleeper', 'You’re a zombie in disguise. Everyone sees you as human, even the people you bite. Connect with humans to bite them without being seen. Someone immune, or a Medic, will cure you and expose you.'],
+  medic: ['Medic', 'You have one dose. The first zombie or Sleeper you connect with is cured, and you’re safe from their bite. After that you’re an ordinary human.'],
+};
+
+function roleCard(g) {
+  if (!g.role) return null;
+  const [name, text] = ROLE_TEXT[g.role];
+  const show = S.peek;
+  const flip = () => {
+    S.peek = !S.peek;
+    render();
+    if (S.peek) setTimeout(() => { if (S.peek) { S.peek = false; render(); } }, 6000);
+  };
+  return h('button', { class: `secret${show ? ' open' : ''}`, onclick: flip, 'aria-label': show ? `Your secret: ${name}. Tap to hide.` : 'You have a secret role. Tap to look.' },
+    h('p', { class: 'kicker' }, 'Your secret'),
+    show
+      ? [h('p', { class: 'secret-name' }, name), h('p', { class: 'secret-text' }, text)]
+      : [h('p', { class: 'secret-name' }, 'Tap to look'), h('p', { class: 'secret-text' }, 'Only you can see this. Make sure nobody is watching.')]);
+}
+
+function badgeShelf() {
+  const have = new Set(S.career?.badges || []);
+  return [
+    h('div', { class: 'section' }, 'Badges', h('span', {}, `${have.size} of ${BADGES.length}`)),
+    h('ul', { class: 'badges' }, BADGES.map((b) => h('li', { class: have.has(b.id) ? 'got' : '' },
+      h('span', { class: 'medal' }, have.has(b.id) ? '★' : '?'),
+      h('span', { class: 'b-name' }, have.has(b.id) ? b.name : '???'),
+      h('span', { class: 'b-hint' }, b.hint)))),
   ];
 }
 
@@ -1028,7 +1146,7 @@ function youScreen() {
 
 function download() {
   const people = Object.values(S.peers).map(({ device, name, state, msgs }) => ({ device, name, state, messages: msgs }));
-  const data = { app: 'Tap', exported: new Date().toISOString(), me: { name: S.me.name, device: S.me.device }, people, blocked: S.blocks, outbreak: S.game };
+  const data = { app: 'Tap', exported: new Date().toISOString(), me: { name: S.me.name, device: S.me.device }, people, blocked: S.blocks, outbreak: S.game, career: S.career };
   const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })), download: 'tap-data.json' });
   document.body.append(a);
   a.click();
@@ -1107,11 +1225,12 @@ async function start() {
     S.peers = data.peers || {};
     S.blocks = data.blocks || [];
     S.game = data.game || null;
+    S.career = data.career || freshCareer();
   } catch {
     S.me = null; // no IndexedDB (some private modes): start fresh
   }
   if (S.me) {
-    S.game = await thisWeek(S.game, S.me.device);
+    await refreshWeek();
     expireAsks();
     // Chats stuck before messages were resent: ask again, and they'll answer.
     for (const p of Object.values(S.peers)) {
@@ -1126,8 +1245,9 @@ async function start() {
   clearInterval(weekTimer);
   weekTimer = setInterval(async () => { // a new week can start while the app is open
     if (S.me && S.game && !S.elsewhere) {
-      const g = await thisWeek(S.game, S.me.device);
-      if (g !== S.game) { S.game = g; changed(); }
+      const before = [S.game, S.career?.dare?.day];
+      await refreshWeek();
+      if (S.game !== before[0] || S.career.dare?.day !== before[1]) changed(); // a new day or week began
     }
   }, 60000);
 }
