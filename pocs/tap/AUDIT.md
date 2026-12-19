@@ -48,8 +48,10 @@ memory and Postgres, and by e2e scenario 17.
 7. **Not tested on real phones.** All tests run in desktop Chromium with fake
    location, microphone and camera. Safari on iOS (voice recording formats,
    background tabs, the share sheet) needs a hands-on pass before launch.
-8. **Legal pages.** No terms, privacy policy, or community rules page yet
-   (planned for the documentation pass).
+8. **Legal pages.** Done: Safety, Community rules, Terms and Privacy pages
+   are live in the app, and `TRUST_AND_SAFETY.md` says how to handle reports.
+   They still need a lawyer's review, and the operator can't yet block a phone
+   by hand.
 
 ## 3. Product fit
 
@@ -75,7 +77,7 @@ open it at the same time, and give them a reason to open it *now*.
 2. **Rate limits and a speed check on location** (risks 2, 3 and 5). Small server
    change, large safety gain.
 3. **Age assurance decision** (risk 1) before any public marketing.
-4. **Terms, privacy policy, community rules, a report contact.**
+4. ~~Terms, privacy policy, community rules, a report contact.~~ Done; still needs a lawyer's review.
 5. **Real-device test pass** on iPhone Safari and Android Chrome.
 6. Then consider **Web Push**, knowing what it stores.
 

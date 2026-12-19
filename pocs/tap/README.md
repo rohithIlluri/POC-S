@@ -186,6 +186,13 @@ One command runs them all:
 CI runs all four on every change to Tap (`.github/workflows/ci-tap.yml`).
 See `e2e/README.md` for the browser suite.
 
+## Safety and legal
+
+The app serves [Safety](web/safety.html), [Community rules](web/rules.html),
+[Terms](web/terms.html) and [Privacy](web/privacy.html) pages. Signing up
+means agreeing to the Terms and rules. [TRUST_AND_SAFETY.md](TRUST_AND_SAFETY.md)
+is the operator's playbook for reports, child safety and legal requests.
+
 ## Audit
 
 See [AUDIT.md](AUDIT.md) for the latest end-to-end and product-fit audit:

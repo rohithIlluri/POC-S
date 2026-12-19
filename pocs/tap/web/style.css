@@ -262,6 +262,11 @@ button.row:active { background: var(--surface); }
 .list-card { margin-top: 12px; padding: 4px 6px; display: grid; }
 .list-card button { background: none; border: 0; text-align: left; padding: 14px 12px; font-size: 15.5px; }
 .list-card button + button { border-top: 1px solid var(--line); }
+.list-card a { display: block; padding: 14px 12px; font-size: 15.5px; color: var(--ink); text-decoration: none; }
+.list-card a + a { border-top: 1px solid var(--line); }
+.check a, .fine a { color: var(--side); }
+.tip-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.tip-foot a { color: var(--side); font-size: 14px; }
 
 /* ---- moments and toasts ---- */
 .moment {

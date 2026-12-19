@@ -847,6 +847,32 @@ async function scenario(name, fn) {
     check('the You screen keeps the safety advice', (await solo.page.locator('.section:has-text("Safety")').count()) === 1);
   });
 
+  await scenario('18. Safety, rules, terms and privacy are one tap away', async () => {
+    const pat = await phone('Pat', L(31), LON, { skipOnboard: true });
+    const label = await pat.page.textContent('label.check');
+    check('signing up means agreeing to the Terms and Community rules', /18 or older and agree to the Terms and Community rules/.test(label));
+    check('and the sign-up screen links the Privacy policy and Safety', (await pat.page.locator('.fine a[href="privacy.html"]').count()) === 1 && (await pat.page.locator('.fine a[href="safety.html"]').count()) === 1);
+    const [tab] = await Promise.all([pat.ctx.waitForEvent('page'), pat.page.click('label.check a[href="terms.html"]')]);
+    await tab.waitForLoadState();
+    check('a legal link opens in its own tab, so nothing typed is lost', (await tab.title()) === 'Terms of Use · Tap' && (await pat.page.inputValue('#name')) === '');
+    check('opening the link doesn’t tick the 18+ box for you', !(await pat.page.isChecked('#adult')));
+    await tab.close();
+    const pages = { 'safety.html': ['911', 'Report and block'], 'rules.html': ['18 or older', 'No means no'], 'terms.html': ['18 or older', 'as is'], 'privacy.html': ['30 seconds', '10 minutes', '24 hours'] };
+    for (const [file, words] of Object.entries(pages)) {
+      const page = await pat.ctx.newPage();
+      const errs = [];
+      page.on('console', (m) => { if (m.type() === 'error') errs.push(m.text()); });
+      const res = await page.goto(pat.base + file);
+      const text = await page.textContent('main');
+      check(`${file} loads with its own styles and says what it should`, res.status() === 200 && words.every((w) => text.includes(w)) && errs.length === 0 && (await page.evaluate(() => getComputedStyle(document.body).backgroundColor)) === 'rgb(8, 8, 10)');
+      await page.close();
+    }
+    await onboard(pat);
+    await pat.page.click('button.me');
+    const about = pat.page.locator('.section:has-text("About") + .list-card a');
+    check('the You screen lists safety, rules, terms, privacy and a contact', (await about.count()) === 5 && (await about.last().getAttribute('href')).startsWith('mailto:'));
+  });
+
   // final accounting
   current = 'Final';
   console.log('\n▶ Final: what is left on the server');
