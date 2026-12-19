@@ -33,7 +33,7 @@ const phones = [];
 
 async function phone(name, lat, lon, opts = {}) {
   const base = opts.base || BASES[nextBase++ % 2];
-  const ctx = await browser.newContext({ viewport: { width: 390, height: 780 }, geolocation: { latitude: lat, longitude: lon }, permissions: ['geolocation', 'microphone'], acceptDownloads: true });
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 780 }, geolocation: { latitude: lat, longitude: lon }, permissions: ['geolocation', 'microphone', 'clipboard-read', 'clipboard-write'], acceptDownloads: true });
   const page = await ctx.newPage();
   const p = { name, ctx, page, base, errors: [], headers: [], lat, lon };
   page.on('pageerror', (e) => p.errors.push('pageerror: ' + e.message));
@@ -131,7 +131,9 @@ async function outbreak(p) {
   return { state, allies: stats[0], bitten: stats[1], cured: stats[2] };
 }
 
+const ONLY = process.env.TAP_E2E_ONLY; // e.g. TAP_E2E_ONLY=17. to rerun one scenario
 async function scenario(name, fn) {
+  if (ONLY && !name.startsWith(ONLY)) return;
   current = name;
   console.log(`\n▶ ${name}`);
   const before = phones.length;
@@ -418,6 +420,11 @@ async function scenario(name, fn) {
     check('Ada removed Ben: gone from her People', (await ada.page.locator('button.row:has-text("Ben")').count()) === 0);
     await home(ben); await tab(ben, 'Chats');
     check('removal is local: Ben still has Ada', (await ben.page.locator('button.row:has-text("Ada")').count()) === 1);
+    await openChatWith(ben, 'Ada');
+    await say(ben, 'are you there');
+    await sleep(8000);
+    check('once removed, Ben’s messages don’t reach Ada', (await ada.page.locator('.badge').count()) === 0 && (await ada.page.locator('button.row:has-text("Ben")').count()) === 0);
+    check('and Ben is never shown a false “Delivered”', (await ben.page.locator('.receipt.ok').count()) === 0);
   });
 
   await scenario('8. Report, block, and the three-strikes rule', async () => {
@@ -813,6 +820,31 @@ async function scenario(name, fn) {
     check('removing it takes it away from them', true);
     check('no photo crossed the wire unsealed', !everyBody.join('\n').includes('data:image/jpeg'));
     check('and no voice or photo is in the server’s tables', !/GkXfo|data:image/.test(rows("select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t").join('\n')));
+  });
+
+  await scenario('17. An empty radar is not a dead end: signs of life, invites, safety', async () => {
+    const solo = await phone('Sol', L(30), LON);
+    await on(solo);
+    await solo.page.waitForSelector('.radar-hint:has-text("first one around here")', { timeout: 20000 });
+    check('alone: told they’re the first one around, not just “nobody”', true);
+    check('and offered a way to invite people', (await solo.page.locator('button:has-text("Invite people nearby")').count()) === 1);
+    const shares = await solo.page.evaluate(() => !!navigator.share);
+    await solo.page.click('button:has-text("Invite people nearby")');
+    if (!shares) {
+      await solo.page.waitForSelector('.toast:has-text("Link copied")', { timeout: 5000 });
+      check('inviting copies a link to Tap', await solo.page.evaluate(async () => (await navigator.clipboard.readText()).includes(location.origin)));
+    } else check('inviting opens the share sheet', true);
+    const far = await phone('Faye', L(30) + 0.009, LON); // about a kilometre away
+    await on(far);
+    await solo.page.waitForSelector('.radar-hint:has-text("1 person has Tap open within 2 km")', { timeout: 20000 });
+    check('someone a kilometre away isn’t listed, but is counted as a sign of life', (await blip(solo, 'Faye').count()) === 0);
+    check('the count is only a number: no name or position of who it is', !(await solo.page.textContent('.screen')).includes('Faye'));
+    check('a safety note is shown once', (await solo.page.locator('.tip:has-text("Meeting someone from Tap")').count()) === 1);
+    await solo.page.click('.tip button:has-text("Got it")');
+    await solo.page.reload(); await solo.page.waitForSelector('.tabs');
+    check('and stays dismissed', (await solo.page.locator('.tip').count()) === 0);
+    await solo.page.click('button.me');
+    check('the You screen keeps the safety advice', (await solo.page.locator('.section:has-text("Safety")').count()) === 1);
   });
 
   // final accounting

@@ -44,6 +44,7 @@ type Config struct {
 
 	RadarM        float64       // how far the radar reaches
 	RadarMax      int           // how many people one radar lists, nearest first
+	AroundM       float64       // how far the "people around" count reaches: a sign of life when nobody is near
 	Fresh         time.Duration // presence older than this is off the radar
 	MailTTL       time.Duration // undelivered mail is deleted after this
 	MailPerMinute int           // envelopes one phone may send a minute
@@ -55,7 +56,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		Now: time.Now, Logf: log.Printf,
-		RadarM: 100, RadarMax: 30, Fresh: 30 * time.Second, MailTTL: 10 * time.Minute, MailPerMinute: 60,
+		RadarM: 100, RadarMax: 30, AroundM: 2000, Fresh: 30 * time.Second, MailTTL: 10 * time.Minute, MailPerMinute: 60,
 		ReportWindow: 24 * time.Hour, ReportsToHide: 3, MaxSkew: time.Minute,
 	}
 }
@@ -168,7 +169,7 @@ func (s *Server) handleRadar(w http.ResponseWriter, r *http.Request, c caller) {
 		return
 	}
 	var people []person
-	more := 0
+	more, around := 0, 0
 	err := s.st.Tx(func(tx store.Tx) error {
 		now := s.cfg.Now()
 		if s.hidden(tx, c.device, now) {
@@ -179,6 +180,7 @@ func (s *Server) handleRadar(w http.ResponseWriter, r *http.Request, c caller) {
 			Geohash: req.Geohash, Lat: lat, Lon: lon, UpdatedAt: now}
 		tx.PutPresence(me)
 		people = s.nearby(tx, me, now)
+		around = s.around(tx, me, now)
 		if max := s.cfg.RadarMax; max > 0 && len(people) > max { // a crowd: the nearest are listed, the rest are only counted
 			more = len(people) - max
 			people = people[:max]
@@ -189,7 +191,7 @@ func (s *Server) handleRadar(w http.ResponseWriter, r *http.Request, c caller) {
 		s.writeErr(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"people": people, "more": more})
+	writeJSON(w, 200, map[string]any{"people": people, "more": more, "around": around})
 }
 
 func (s *Server) nearby(tx store.Tx, me store.Presence, now time.Time) []person {
@@ -209,6 +211,22 @@ func (s *Server) nearby(tx store.Tx, me store.Presence, now time.Time) []person 
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].dist < out[j].dist }) // closest first
 	return out
+}
+
+// around counts other phones with the radar open within AroundM: only a
+// number, rounded down to tens past 10, so it says "Tap is alive here" without
+// saying who or where.
+func (s *Server) around(tx store.Tx, me store.Presence, now time.Time) int {
+	if s.cfg.AroundM <= 0 {
+		return 0
+	}
+	dLat := s.cfg.AroundM / metresPerDeg
+	dLon := s.cfg.AroundM / (metresPerDeg * math.Max(math.Cos(me.Lat*math.Pi/180), 0.01))
+	n := tx.CountPresenceNear(me.Lat-dLat, me.Lat+dLat, me.Lon-dLon, me.Lon+dLon, now.Add(-s.cfg.Fresh)) - 1 // not me
+	if n > 10 {
+		n = n / 10 * 10
+	}
+	return max(n, 0)
 }
 
 func (s *Server) hidden(tx store.Tx, device string, now time.Time) bool {

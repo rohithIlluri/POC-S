@@ -452,3 +452,24 @@ func TestMicrophoneAndMediaAreAllowedOnlyForThisSite(t *testing.T) {
 		t.Fatalf("csp: %s", csp)
 	}
 }
+
+func TestTheRadarSaysHowManyAreAroundWithoutSayingWho(t *testing.T) {
+	ts := newServer(t, &clock{}, nil)
+	me := newPhone(t, ts, "Me")
+	// 13 phones about a kilometre away: too far for the radar, near enough to count
+	lat, lon := geo.GeohashCenter("9yzgez3k")
+	kmNorth := geo.Geohash(lat+0.009, lon, 8)
+	for i := 0; i < 13; i++ {
+		newPhone(t, ts, fmt.Sprintf("Far%d", i)).radar(kmNorth)
+	}
+	var v struct {
+		People []person
+		Around int
+	}
+	if err := me.do("POST", "/v1/radar", map[string]string{"name": "Me", "geohash": "9yzgez3k", "box_key": me.box, "bind": me.bind}, &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.People) != 0 || v.Around != 10 {
+		t.Fatalf("want nobody listed and 'around' rounded down to 10; got %d listed, around %d", len(v.People), v.Around)
+	}
+}
