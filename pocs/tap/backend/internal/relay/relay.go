@@ -42,15 +42,16 @@ type Config struct {
 	Store  string // which store, for /healthz: "memory" or "postgres"
 	Logf   func(format string, args ...any)
 
-	RadarM        float64       // how far the radar reaches
-	RadarMax      int           // how many people one radar lists, nearest first
-	AroundM       float64       // how far the "people around" count reaches: a sign of life when nobody is near
-	Fresh         time.Duration // presence older than this is off the radar
-	MailTTL       time.Duration // undelivered mail is deleted after this
-	MailPerMinute int           // envelopes one phone may send a minute
-	ReportWindow  time.Duration // reports count, and are kept, this long
-	ReportsToHide int           // distinct reporters that take a phone off the radar
-	MaxSkew       time.Duration // allowed clock difference on signed requests
+	RadarM        float64         // how far the radar reaches
+	RadarMax      int             // how many people one radar lists, nearest first
+	AroundM       float64         // how far the "people around" count reaches: a sign of life when nobody is near
+	Fresh         time.Duration   // presence older than this is off the radar
+	MailTTL       time.Duration   // undelivered mail is deleted after this
+	MailPerMinute int             // envelopes one phone may send a minute
+	ReportWindow  time.Duration   // reports count, and are kept, this long
+	ReportsToHide int             // distinct reporters that take a phone off the radar
+	Blocked       map[string]bool // device ids the operator has removed from Tap
+	MaxSkew       time.Duration   // allowed clock difference on signed requests
 }
 
 func DefaultConfig() Config {
@@ -172,6 +173,7 @@ func (s *Server) handleRadar(w http.ResponseWriter, r *http.Request, c caller) {
 	more, around := 0, 0
 	err := s.st.Tx(func(tx store.Tx) error {
 		now := s.cfg.Now()
+		more = 0 // a retried transaction starts over
 		if s.hidden(tx, c.device, now) {
 			return fail(403, "hidden", "several people reported this phone; it's off the radar for a day")
 		}
@@ -180,7 +182,6 @@ func (s *Server) handleRadar(w http.ResponseWriter, r *http.Request, c caller) {
 			Geohash: req.Geohash, Lat: lat, Lon: lon, UpdatedAt: now}
 		tx.PutPresence(me)
 		people = s.nearby(tx, me, now)
-		around = s.around(tx, me, now)
 		if max := s.cfg.RadarMax; max > 0 && len(people) > max { // a crowd: the nearest are listed, the rest are only counted
 			more = len(people) - max
 			people = people[:max]
@@ -191,6 +192,9 @@ func (s *Server) handleRadar(w http.ResponseWriter, r *http.Request, c caller) {
 		s.writeErr(w, err)
 		return
 	}
+	if len(people) == 0 { // only an empty radar shows it
+		around = s.around(req.Geohash)
+	}
 	writeJSON(w, 200, map[string]any{"people": people, "more": more, "around": around})
 }
 
@@ -200,7 +204,7 @@ func (s *Server) nearby(tx store.Tx, me store.Presence, now time.Time) []person 
 	out := []person{}
 	for _, p := range tx.PresenceNear(me.Lat-dLat, me.Lat+dLat, me.Lon-dLon, me.Lon+dLon, now.Add(-s.cfg.Fresh)) {
 		d := geo.GeohashDistanceM(me.Geohash, p.Geohash)
-		if p.Device == me.Device || d > s.cfg.RadarM || s.hidden(tx, p.Device, now) {
+		if p.Device == me.Device || d > s.cfg.RadarM || s.cfg.Blocked[p.Device] || s.hidden(tx, p.Device, now) {
 			continue
 		}
 		near := "nearby"
@@ -215,14 +219,20 @@ func (s *Server) nearby(tx store.Tx, me store.Presence, now time.Time) []person 
 
 // around counts other phones with the radar open within AroundM: only a
 // number, rounded down to tens past 10, so it says "Tap is alive here" without
-// saying who or where.
-func (s *Server) around(tx store.Tx, me store.Presence, now time.Time) int {
+// saying who or where. It is a nicety, so if the count fails the radar still works.
+func (s *Server) around(geohash string) int {
 	if s.cfg.AroundM <= 0 {
 		return 0
 	}
+	lat, lon := geo.GeohashCenter(geohash)
 	dLat := s.cfg.AroundM / metresPerDeg
-	dLon := s.cfg.AroundM / (metresPerDeg * math.Max(math.Cos(me.Lat*math.Pi/180), 0.01))
-	n := tx.CountPresenceNear(me.Lat-dLat, me.Lat+dLat, me.Lon-dLon, me.Lon+dLon, now.Add(-s.cfg.Fresh)) - 1 // not me
+	dLon := s.cfg.AroundM / (metresPerDeg * math.Max(math.Cos(lat*math.Pi/180), 0.01))
+	n, err := s.st.CountNear(lat-dLat, lat+dLat, lon-dLon, lon+dLon, s.cfg.Now().Add(-s.cfg.Fresh))
+	if err != nil {
+		s.cfg.Logf("around: %v", err)
+		return 0
+	}
+	n-- // not me
 	if n > 10 {
 		n = n / 10 * 10
 	}

@@ -56,6 +56,12 @@ func (s *Server) signed(h func(http.ResponseWriter, *http.Request, caller)) http
 			s.writeErr(w, fail(401, "bad_signature", "the request signature doesn't match"))
 			return
 		}
+		// A phone the operator removed can still collect its mail and leave the
+		// radar, but it can't be seen, send or report.
+		if s.cfg.Blocked[DeviceID(keyB64)] && r.Method == "POST" && r.URL.Path != "/v1/inbox" {
+			s.writeErr(w, fail(403, "blocked", "this phone has been removed from Tap"))
+			return
+		}
 		h(w, r, caller{device: DeviceID(keyB64), key: key, keyB64: keyB64, body: body})
 	}
 }

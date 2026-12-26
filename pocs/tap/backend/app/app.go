@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/rohithIlluri/POC-S/pocs/tap/backend/internal/relay"
 	"github.com/rohithIlluri/POC-S/pocs/tap/backend/internal/store"
@@ -28,6 +30,7 @@ type Options struct {
 func Run(o Options) error {
 	cfg := relay.DefaultConfig()
 	cfg.Static = web.FS
+	cfg.Blocked = blocked(os.Getenv("TAP_BLOCKED"))
 
 	var st store.Store = store.NewMemory()
 	if o.DBURL != "" {
@@ -69,6 +72,20 @@ func Run(o Options) error {
 	}
 	log.Print("stopped")
 	return nil
+}
+
+// blocked reads TAP_BLOCKED: the phone IDs the operator has removed from Tap,
+// separated by commas or spaces.
+func blocked(list string) map[string]bool {
+	out := map[string]bool{}
+	for _, id := range strings.FieldsFunc(list, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+		if len(id) != 22 {
+			log.Printf("TAP_BLOCKED: %q is not a full 22-character phone ID; ignored", id)
+			continue
+		}
+		out[id] = true
+	}
+	return out
 }
 
 // EnvOr returns the environment variable key, or def when it is unset.

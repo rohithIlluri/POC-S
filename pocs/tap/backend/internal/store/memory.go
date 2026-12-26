@@ -43,8 +43,10 @@ func (t *memTx) PresenceNear(minLat, maxLat, minLon, maxLon float64, since time.
 	return out
 }
 
-func (t *memTx) CountPresenceNear(minLat, maxLat, minLon, maxLon float64, since time.Time) int {
-	return len(t.PresenceNear(minLat, maxLat, minLon, maxLon, since))
+func (m *Memory) CountNear(minLat, maxLat, minLon, maxLon float64, since time.Time) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len((*memTx)(m).PresenceNear(minLat, maxLat, minLon, maxLon, since)), nil
 }
 
 func (t *memTx) PutMail(m Mail) {

@@ -847,6 +847,87 @@ async function scenario(name, fn) {
     check('the You screen keeps the safety advice', (await solo.page.locator('.section:has-text("Safety")').count()) === 1);
   });
 
+  await scenario('18. Safety, rules, terms and privacy are one tap away', async () => {
+    const pat = await phone('Pat', L(31), LON, { skipOnboard: true });
+    const label = await pat.page.textContent('label.check');
+    check('signing up means agreeing to the Terms and Community rules', /18 or older and agree to the Terms and Community rules/.test(label));
+    check('and the sign-up screen links the Privacy policy and Safety', (await pat.page.locator('.fine a[href="privacy.html"]').count()) === 1 && (await pat.page.locator('.fine a[href="safety.html"]').count()) === 1);
+    const [tab] = await Promise.all([pat.ctx.waitForEvent('page'), pat.page.click('label.check a[href="terms.html"]')]);
+    await tab.waitForLoadState();
+    check('a legal link opens in its own tab, so nothing typed is lost', (await tab.title()) === 'Terms of Use · Tap' && (await pat.page.inputValue('#name')) === '');
+    check('opening the link doesn’t tick the 18+ box for you', !(await pat.page.isChecked('#adult')));
+    await tab.close();
+    const pages = { 'safety.html': ['911', 'Report and block'], 'rules.html': ['18 or older', 'No means no'], 'terms.html': ['18 or older', 'as is'], 'privacy.html': ['30 seconds', '10 minutes', '24 hours'] };
+    for (const [file, words] of Object.entries(pages)) {
+      const page = await pat.ctx.newPage();
+      const errs = [];
+      page.on('console', (m) => { if (m.type() === 'error') errs.push(m.text()); });
+      const res = await page.goto(pat.base + file);
+      const text = await page.textContent('main');
+      check(`${file} loads with its own styles and says what it should`, res.status() === 200 && words.every((w) => text.includes(w)) && errs.length === 0 && (await page.evaluate(() => getComputedStyle(document.body).backgroundColor)) === 'rgb(8, 8, 10)');
+      await page.close();
+    }
+    await onboard(pat);
+    await pat.page.click('button.me');
+    const about = pat.page.locator('.section:has-text("About") + .list-card a');
+    check('the You screen lists safety, rules, terms, privacy and a contact', (await about.count()) === 5 && (await about.last().getAttribute('href')).startsWith('mailto:'));
+  });
+
+  await scenario('19. Reporting works when it matters, and Terms reach everyone', async () => {
+    const vic = await phone('Vic', L(32), LON), cad = await phone('Cad', L(32) + 0.0002, LON);
+    await on(vic); await on(cad);
+    await waitBlip(cad, 'Vic');
+    await blip(cad, 'Vic').dispatchEvent('click');
+    await vic.page.waitForSelector('.row.incoming');
+    await vic.page.click('.row.incoming .row-open');
+    check('a request can be opened without accepting it', (await vic.page.locator('.connect-bar button:has-text("Accept")').count()) === 1);
+    await vic.page.click('.menu summary');
+    check('and offers Decline, not Cancel', (await vic.page.locator('.menu-items >> text=Decline request').count()) === 1);
+    await vic.page.click('.menu-items >> text=Report and block');
+    const cadId = await deviceOf(cad);
+    const href = decodeURIComponent(await vic.page.getAttribute('.sheet a[href^="mailto:"]', 'href'));
+    check('the report sheet’s email link carries their full phone ID', href.includes(cadId) && href.includes('Cad'));
+    await vic.page.screenshot({ path: `${SHOTS}19-report.png` });
+    await vic.ctx.setOffline(true);
+    await vic.page.click('.sheet button.danger-fill');
+    await sleep(1500);
+    const reported = () => rows(`select about from reports where about = '${cadId}'`).length;
+    check('a report made with no signal hasn’t reached the server', reported() === 0);
+    await vic.page.reload().catch(() => {}); // even if they close Tap: it opens from the phone’s own copy
+    await vic.page.waitForSelector('.tabs', { timeout: 15000 });
+    await vic.ctx.setOffline(false);
+    for (let i = 0; i < 40 && !reported(); i++) await sleep(500);
+    check('it is sent once there’s signal again', reported() === 1);
+
+    // someone who joined before the Terms existed
+    await cad.page.evaluate(() => new Promise((res, rej) => {
+      const q = indexedDB.open('tap-local');
+      q.onerror = () => rej(q.error);
+      q.onsuccess = () => {
+        const db = q.result, tx = db.transaction('kv', 'readwrite'), st = tx.objectStore('kv'), g = st.get('me');
+        g.onsuccess = () => { const me = g.result; delete me.terms; st.put(me, 'me'); };
+        tx.oncomplete = () => { db.close(); res(); };
+      };
+    }));
+    await cad.page.reload();
+    await cad.page.waitForSelector('button.go:has-text("Agree and continue")');
+    await cad.page.screenshot({ path: `${SHOTS}19-agree.png` });
+    let calls = 0;
+    cad.page.on('request', (r) => { if (r.url().includes('/v1/')) calls++; });
+    await sleep(3000);
+    check('someone from before the Terms sees them, and Tap waits', calls === 0 && (await cad.page.locator('.tabs').count()) === 0);
+    await cad.page.click('button.go:has-text("Agree and continue")');
+    await cad.page.waitForSelector('.tabs');
+    check('agreeing carries on as the same phone', (await deviceOf(cad)) === cadId);
+    await cad.page.reload(); await cad.page.waitForSelector('.tabs');
+    check('and they’re only asked once', true);
+
+    await cad.page.route('**/v1/radar', (r) => r.fulfill({ status: 403, contentType: 'application/json', body: '{"code":"blocked","error":"x"}' }));
+    cad.expectErrors = true;
+    await cad.page.waitForSelector('text=removed from Tap', { timeout: 15000 });
+    check('a phone the operator removed is told, with a way to appeal', decodeURIComponent(await cad.page.getAttribute('.hero-block a[href^="mailto:"]', 'href')).includes(cadId));
+  });
+
   // final accounting
   current = 'Final';
   console.log('\n▶ Final: what is left on the server');

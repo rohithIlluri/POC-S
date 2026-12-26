@@ -16,6 +16,21 @@ Server: `GET /v1/radar` now returns `around` (count within `AroundM`, default
 is stored. Covered by `TestTheRadarSaysHowManyAreAroundWithoutSayingWho` on
 memory and Postgres, and by e2e scenario 17.
 
+### Second review (26 December)
+
+Every claim on the new legal pages was checked against the code.
+
+| Finding | Fix |
+|---|---|
+| **The 2 km count slowed a busy area down and caused errors.** It ran inside the serializable transaction, so every phone within 2 km conflicted with every other. With 150 phones polling at once through 5 instances, 1,500 radar calls went from 0 errors to 96, and p95 from 31 ms to 613 ms. | Counted outside the transaction, and only when the radar is empty. `TestABusyNeighbourhoodDoesNotFightItself` fails on the old code. |
+| **The Terms said we can block phones. We couldn't.** | `TAP_BLOCKED` lists phone IDs removed from Tap. The phone is told, and how to appeal. |
+| **A report email couldn't say who it was about.** Nobody could see the other person's phone ID. | The Report sheet has an "email us" link with the ID filled in. |
+| **Someone sending an unwanted request couldn't be reported**, only declined. | A request opens, with Report in its menu. |
+| **A report made with no signal was lost**, though the app said "Reported". | Reports wait on the phone until the server has them. |
+| **People already using Tap never saw the Terms.** | They're shown them once and must agree. Changing `TERMS` in `app.js` asks everyone again. |
+| **Pages that weren't accurate**: microphone "while you hold" (it's a tap), rows "deleted" at 30 s (hidden, then erased by the next request), a download that "has everything" (no photos or voice), and "never your exact spot" with no mention of location faking. | Corrected. |
+| **Turning the radar off could be undone** for up to 30 s by an update already on its way. | The phone leaves again when that update returns. |
+
 ## 2. Open risks, most serious first
 
 1. **Age assurance is a checkbox.** Omegle's shutdown came after a lawsuit
@@ -41,15 +56,20 @@ memory and Postgres, and by e2e scenario 17.
    need both phones to have Tap open. This is the honest cost of "nothing is
    saved". Web Push would need a stored push endpoint per device: a deliberate
    trade-off for you to make, not a default.
-5. **Byte budget.** Envelopes can be 96 KB; nothing limits how many one device
-   sends per minute. Needs a per-key rate limit before any serious traffic.
+5. **Byte budget.** One phone may send 60 envelopes a minute of up to 96 KB
+   each, so about 6 MB a minute, and keys are free. Needs a limit on bytes and
+   per IP before any serious traffic.
 6. **The game trusts phones.** Scores and roles are computed on each phone. Fine
    for fun; do not attach prizes to it.
 7. **Not tested on real phones.** All tests run in desktop Chromium with fake
    location, microphone and camera. Safari on iOS (voice recording formats,
    background tabs, the share sheet) needs a hands-on pass before launch.
-8. **Legal pages.** No terms, privacy policy, or community rules page yet
-   (planned for the documentation pass).
+8. **Legal pages.** Done: Safety, Community rules, Terms and Privacy pages
+   are live in the app, and `TRUST_AND_SAFETY.md` says how to handle reports.
+   They still need a lawyer's review.
+9. **A late yes can be one-sided.** If someone accepts just as the request
+   expires or is taken back, their phone shows a connection the other doesn't.
+   Their messages then stay on "Sent". Found by reading the code; rare.
 
 ## 3. Product fit
 
@@ -75,7 +95,7 @@ open it at the same time, and give them a reason to open it *now*.
 2. **Rate limits and a speed check on location** (risks 2, 3 and 5). Small server
    change, large safety gain.
 3. **Age assurance decision** (risk 1) before any public marketing.
-4. **Terms, privacy policy, community rules, a report contact.**
+4. ~~Terms, privacy policy, community rules, a report contact.~~ Done; still needs a lawyer's review.
 5. **Real-device test pass** on iPhone Safari and Android Chrome.
 6. Then consider **Web Push**, knowing what it stores.
 

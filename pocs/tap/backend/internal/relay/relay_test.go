@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -366,6 +367,8 @@ func (oneLetter) TakeMail(string) []store.Mail {
 
 func (oneLetter) Forget(_, _, _ time.Time) {}
 
+func (twice) CountNear(_, _, _, _ float64, _ time.Time) (int, error) { return 0, nil }
+
 func (twice) Tx(fn func(store.Tx) error) error {
 	_ = fn(oneLetter{}) // the first try; its result is thrown away
 	return fn(oneLetter{})
@@ -471,5 +474,70 @@ func TestTheRadarSaysHowManyAreAroundWithoutSayingWho(t *testing.T) {
 	}
 	if len(v.People) != 0 || v.Around != 10 {
 		t.Fatalf("want nobody listed and 'around' rounded down to 10; got %d listed, around %d", len(v.People), v.Around)
+	}
+}
+
+// The operator can remove one phone: it can't be seen, send or report.
+func TestABlockedPhoneIsOutButCanStillLeave(t *testing.T) {
+	blocked := map[string]bool{}
+	ts := newServer(t, nil, func(c *relay.Config) { c.Blocked = blocked })
+	bad, ben := newPhone(t, ts, "Bad"), newPhone(t, ts, "Ben")
+	bad.radar("9yzgez3k")
+	if find(ben.radar("9yzgez3k"), bad) == nil {
+		t.Fatal("before the block they see each other")
+	}
+	blocked[bad.device] = true
+	if find(ben.radar("9yzgez3k"), bad) != nil {
+		t.Fatal("a blocked phone must leave the radar at once")
+	}
+	wantCode(t, bad.do("POST", "/v1/radar", map[string]string{"name": "Bad", "geohash": "9yzgez3k", "box_key": bad.box, "bind": bad.bind}, nil), "blocked")
+	wantCode(t, bad.send(ben, "hi"), "blocked")
+	wantCode(t, bad.do("POST", "/v1/report", map[string]string{"about": ben.device}, nil), "blocked")
+	if err := bad.do("DELETE", "/v1/radar", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Everyone in one neighbourhood polls at once, through several server
+// instances sharing one database, as in production. The wide "people around"
+// count must not make their transactions conflict: under load that
+// turned radar calls into errors. Only Postgres has this problem.
+func TestABusyNeighbourhoodDoesNotFightItself(t *testing.T) {
+	url := os.Getenv("TAP_TEST_PG")
+	if url == "" {
+		t.Skip("set TAP_TEST_PG")
+	}
+	var servers []*httptest.Server
+	for i := 0; i < 5; i++ {
+		pg, err := store.OpenPostgres(t.Context(), url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pg.Close)
+		cfg := relay.DefaultConfig()
+		cfg.Logf = func(string, ...any) {}
+		ts := httptest.NewServer(relay.New(cfg, pg))
+		t.Cleanup(ts.Close)
+		servers = append(servers, ts)
+	}
+	lat, lon := geo.GeohashCenter("9yzgez3k")
+	var wg sync.WaitGroup
+	errs := make(chan error, 1500)
+	for i := 0; i < 150; i++ {
+		p := newPhone(t, servers[i%len(servers)], fmt.Sprintf("P%d", i))
+		gh := geo.Geohash(lat+float64(i/12)*0.0015, lon+float64(i%12)*0.0015, 8)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := 0; k < 10; k++ {
+				if err := p.do("POST", "/v1/radar", map[string]string{"name": p.name, "geohash": gh, "box_key": p.box, "bind": p.bind}, nil); err != nil {
+					errs <- err
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if len(errs) > 0 {
+		t.Fatalf("%d of 1500 radar calls failed: %v", len(errs), <-errs)
 	}
 }

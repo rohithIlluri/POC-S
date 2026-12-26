@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#08080a">
+  <meta name="color-scheme" content="dark">
+  <title>Privacy policy · Tap</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="legal.css">
+</head>
+<body>
+  <header><a class="home" href="/">Tap</a><nav><a href="safety.html">Safety</a> <a href="rules.html">Community rules</a> <a href="terms.html">Terms</a> <a href="privacy.html" aria-current="page">Privacy</a></nav></header>
+  <main>
+    <h1>Privacy policy</h1>
+    <p class="updated">Effective December 26, 2026</p>
+<p class="lede">Tap is built so that we hold as little about you as possible. Almost everything stays on your phone. This page lists exactly what passes through our server, how long it stays, and who else touches it.</p>
+
+<h2>Who is responsible</h2>
+<p>Tap is run by Rohith Illuri, an individual in the United States. For anything about privacy, email <a href="mailto:rohith.illuri@gmail.com">rohith.illuri@gmail.com</a>.</p>
+
+<h2>On your phone</h2>
+<p>Kept in your browser’s storage for this site:</p>
+<ul>
+  <li>Your keys (your Tap identity), your first name and, if you add one, your photo. While your radar is on, your name and public keys also go to our server, as described below.</li>
+  <li>Your people, requests, chats, voice clips, and who you blocked.</li>
+  <li>Your Outbreak game and progress, and small settings such as whether you’ve seen the safety note.</li>
+</ul>
+<p>You can download your name, people, messages and game (You → Download my data; photos and voice clips aren’t included) or delete it all (You → Delete everything, or clear this site’s data in your browser). We have no copy to restore it from.</p>
+
+<h2>On our server (short-lived)</h2>
+<table>
+  <tr><th>What</th><th>Why</th><th>How long</th></tr>
+  <tr><td><b>Radar presence</b>: a random phone ID, your public keys, your first name, and a map cell of about 38 × 19 m, worked out on your phone from your location</td><td>So people within about 100 m can see you while your radar is on, and so we can count how many people are around</td><td>Hidden from everyone 30 seconds after your phone last updated it, then erased. Erased at once when you turn the radar off</td></tr>
+  <tr><td><b>Sealed messages</b>: requests, messages, voice clips, photos and receipts, encrypted on your phone so only the other phone can open them; plus both phone IDs, the sender’s public key and the time</td><td>To hand them over when the other phone next checks in</td><td>The content is wiped the moment it’s delivered. Everything else expires after 10 minutes</td></tr>
+  <tr><td><b>Reports</b>: the reporting phone’s ID, the reported phone’s ID and the time</td><td>To take a phone that several people report off the radar for a day</td><td>Expires after 24 hours</td></tr>
+</table>
+<p>Expired rows are erased by the next request anyone’s phone makes to Tap, usually within seconds. If nobody is using Tap, they wait, unused, until somebody does. Our database provider may also keep a short recovery history of recent changes under its own policies.</p>
+<p>If we remove a phone from Tap for breaking the rules, we keep its phone ID, and nothing else, on a block list.</p>
+<p>We cannot read your messages, listen to your voice clips or see your photo. We do not know your exact location: your phone rounds it to that map cell before sending. Other people are shown only “right here” or “nearby”, though someone faking their own location could narrow you down to about one map cell.</p>
+
+<h2>What we never collect</h2>
+<p>No account, email address or phone number. No contacts. No exact location history. No advertising IDs, trackers, analytics or ads. We do not sell or share personal information, and we don’t use it for advertising or to train AI.</p>
+
+<h2>Your device’s permissions</h2>
+<ul>
+  <li><b>Location</b>: only while your radar is on, to place you on it. It is rounded on your phone before it is sent.</li>
+  <li><b>Microphone</b>: only while you’re recording a voice message, from when you tap the microphone until you send or cancel (30 seconds at most).</li>
+  <li><b>Photos</b>: only the one picture you choose. It’s cut to a small square on your phone, which also removes where and when it was taken, and is sent only to people you’ve connected with.</li>
+  <li><b>Notifications</b>: shown by your browser while Tap is open. We do not use a push service.</li>
+</ul>
+
+<h2>Other companies involved</h2>
+<ul>
+  <li><b>Vercel</b> runs our server. Like any web host it records basic request logs (such as IP address, browser type, the address requested and the time) for security and operations, kept for a limited period under its own policies. Our own code does not store IP addresses or log messages.</li>
+  <li><b>Neon</b> runs the database that holds the short-lived rows above.</li>
+  <li>Your browser, and on some phones your operating system’s share sheet or clipboard if you use “Invite”.</li>
+</ul>
+<p>Both companies are based in the United States, so your information may be processed there.</p>
+
+<h2>Legal requests</h2>
+<p>We will respond to valid legal process, but we have very little to give: at most the short-lived rows above while they still exist, and we cannot decrypt messages. If we become aware of child sexual abuse material we report it to the National Center for Missing &amp; Exploited Children, as US law requires.</p>
+
+<h2>Children</h2>
+<p>Tap is for adults 18 and over. We do not knowingly allow anyone under 18 to use it. If you believe a child is using Tap, tell us and report them in the app.</p>
+
+<h2>Your rights</h2>
+<p>Depending on where you live (for example under the GDPR, UK GDPR, or California and other US state privacy laws) you may have the right to access, correct, delete or move your personal information, to object to its use, and to complain to your data protection authority. Because your data lives on your phone, you can do most of this yourself from the You screen. For anything else, email us. We’ll answer within 30 days. We will not treat you differently for using these rights.</p>
+<p>Where the GDPR applies, we rely on our legitimate interest in running the service you asked for, and on performing our contract with you, to process the short-lived data above.</p>
+
+<h2>Security</h2>
+<p>Requests are signed by your phone’s key, messages are end-to-end encrypted, and everything travels over HTTPS. No system is perfectly secure; if we learn of a breach that affects you, we’ll say so on this site.</p>
+
+<h2>Changes</h2>
+<p>If we change what we collect we will update this page and its date, and Tap will tell you before you go on.</p>
+  </main>
+  <footer>Tap · run by Rohith Illuri · <a href="mailto:rohith.illuri@gmail.com">rohith.illuri@gmail.com</a></footer>
+</body>
+</html>
