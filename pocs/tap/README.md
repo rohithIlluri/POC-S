@@ -154,6 +154,9 @@ short-lived rows: Neon sets `DATABASE_URL`, and migrations run on start.
 Without a database each instance has its own memory, and two phones can land
 on different instances and miss each other.
 
+**`TAP_BLOCKED`** (optional) is a comma-separated list of full phone IDs removed
+from Tap. See [TRUST_AND_SAFETY.md](TRUST_AND_SAFETY.md).
+
 ## Layout
 
 ```

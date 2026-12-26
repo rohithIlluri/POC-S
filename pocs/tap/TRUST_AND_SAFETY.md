@@ -21,6 +21,7 @@ This file is for whoever runs Tap: what to do when something comes in.
 | Radar presence: phone ID, public keys, first name, ~38 m map cell | 30 seconds |
 | Sealed mail: sender and receiver phone IDs, time; content unreadable | content wiped on delivery, row gone in 10 min |
 | Reports: reporter and reported phone IDs, time | 24 hours |
+| `TAP_BLOCKED`: IDs of phones you removed | until you take them out |
 | Vercel request logs: IP, user agent, path, time | Vercel's retention for the plan |
 
 We **cannot** read messages, voice clips or photos, cannot tie a phone ID
@@ -37,11 +38,16 @@ Tap is live. Use a Gmail label or filter on "Tap".
 1. Reply within 24 hours. Thank them, and if they mention danger, point them
    to 911 and the hotlines on the Safety page.
 2. Ask for: what happened, when, roughly where, the other person's name as
-   shown, their Phone ID if visible, and screenshots.
-3. Block the phone if the report is credible. Today that means adding the
-   phone ID to a server-side blocklist. **Not built yet**; see the roadmap below.
-   Until it exists, the automatic rule (3 reports → off the radar for 24 h)
-   is the only lever.
+   shown, their phone ID (if they used the link, it's already there), and screenshots.
+3. Block the phone if the report is credible. You need its full 22-character
+   phone ID: the "email us" link on the Report sheet fills it in.
+   - In Vercel, open the project's Settings → Environment Variables and add the
+     ID to `TAP_BLOCKED` (several IDs are separated by commas).
+   - Redeploy. The phone can no longer be seen, send or report, and Tap tells
+     its owner it was removed and how to email you.
+   - To undo it, take the ID out and redeploy.
+   - Its owner can still start again by clearing their browser data, which makes
+     a new ID. Blocking slows someone down; it doesn't keep them out.
 4. Keep a short private log: date, summary, action taken. Delete it after a
    year unless there's a legal reason to keep it.
 
@@ -69,7 +75,8 @@ Tap is live. Use a Gmail label or filter on "Tap".
 ### Privacy requests (access, delete, correct)
 
 Reply within 30 days. Explain that everything is on their phone: You →
-Download my data, or You → Delete everything. We hold nothing linked to them.
+Download my data, or You → Delete everything. We hold nothing linked to them, unless their
+phone ID is in `TAP_BLOCKED`.
 
 ### Copyright complaints
 
@@ -81,11 +88,9 @@ Office only if Tap starts hosting anything public.
 
 These are from `AUDIT.md`, in order:
 
-1. **Server-side blocklist** of phone IDs, set by the operator (env var or a
-   tiny admin endpoint). Needed so step 3 above actually works.
-2. **Per-IP rate limits** on new phones, presence updates and sends; refuse
+1. **Per-IP rate limits** on new phones, presence updates and sends; refuse
    impossible jumps in location.
-3. **Age assurance** beyond the checkbox before public marketing.
-4. **Real-device testing** of the Report sheet and links on iPhone and Android.
-5. Move to a dedicated contact address (e.g. `safety@` on Tap's own domain)
+2. **Age assurance** beyond the checkbox before public marketing.
+3. **Real-device testing** of the Report sheet and links on iPhone and Android.
+4. Move to a dedicated contact address (e.g. `safety@` on Tap's own domain)
    and update `CONTACT` in `web/app.js` and the four pages.

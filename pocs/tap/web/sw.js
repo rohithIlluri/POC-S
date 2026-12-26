@@ -1,8 +1,9 @@
 // Keeps the app's own files so Tap opens with no signal. The network always
 // wins when it answers quickly, so a fix reaches phones at once. API calls and
 // anything personal are never touched or stored here.
-const CACHE = 'tap-shell-v3';
-const SHELL = ['/', '/style.css', '/app.js', '/crypto.js', '/game.js', '/career.js', '/media.js', '/geo.js', '/manifest.json', '/icon.svg', '/icon-192.png'];
+const CACHE = 'tap-shell-v4';
+const SHELL = ['/', '/style.css', '/app.js', '/crypto.js', '/game.js', '/career.js', '/media.js', '/geo.js', '/manifest.json', '/icon.svg', '/icon-192.png',
+  '/safety.html', '/rules.html', '/terms.html', '/privacy.html', '/legal.css']; // safety advice opens with no signal too
 const SLOW_MS = 3000;
 
 self.addEventListener('install', (e) => {

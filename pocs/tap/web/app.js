@@ -29,7 +29,7 @@ const ICEBREAKERS = ['Hey 👋', 'What brings you here?', 'Grab a coffee?'];
 const RETRY_FIRST_MS = 12000;
 const RETRY_MAX_MS = 5 * 60 * 1000;
 const OUTBOX_TTL_MS = 24 * 60 * 60 * 1000;
-const PERMANENT = ['hidden', 'bad_recipient', 'bad_payload'];
+const PERMANENT = ['hidden', 'blocked', 'bad_recipient', 'bad_payload'];
 
 // ---- this phone's storage ----
 
@@ -78,7 +78,8 @@ const S = {
   radar: { on: false, status: 'off', people: [], more: 0, gh: '', watch: null, timer: null, sig: '' },
   toast: '',
   moment: null, // a full-screen Outbreak moment after connecting
-  hidden: false, // reported by several people: off the radar for a day
+  hidden: '', // why this phone is off the radar: 'hidden' (reported by several people, for a day) or 'blocked' (removed by the operator)
+  reports: [], // reports that haven't reached the server yet
   clockOffset: 0,
 };
 
@@ -94,7 +95,7 @@ function save() {
 function saveNow() {
   clearTimeout(saveTimer);
   if (S.elsewhere || S.wiping) return Promise.resolve();
-  return store('data', { peers: S.peers, blocks: S.blocks, game: S.game, career: S.career }).catch(() => {});
+  return store('data', { peers: S.peers, blocks: S.blocks, reports: S.reports, game: S.game, career: S.career }).catch(() => {});
 }
 function changed() { save(); render(); }
 
@@ -122,7 +123,7 @@ async function api(method, path, body) {
       S.clockOffset = date - Date.now();
       continue;
     }
-    if (data.code === 'hidden') onHidden();
+    if (data.code === 'hidden' || data.code === 'blocked') onHidden(data.code);
     throw Object.assign(new Error(data.error || `${res.status}`), { status: res.status, code: data.code });
   }
 }
@@ -181,8 +182,8 @@ async function retryTick() {
   return any;
 }
 
-function onHidden() {
-  S.hidden = true;
+function onHidden(why) {
+  S.hidden = why;
   if (S.radar.on) stopRadar(false);
 }
 
@@ -220,7 +221,7 @@ function stopRadar(tellServer = true) {
   const r = S.radar;
   if (r.watch !== null) navigator.geolocation.clearWatch(r.watch);
   clearInterval(r.timer);
-  Object.assign(r, { on: false, status: 'off', people: [], more: 0, gh: '', watch: null, timer: null, sig: '' });
+  Object.assign(r, { on: false, status: 'off', people: [], more: 0, around: 0, gh: '', watch: null, timer: null, sig: '' });
   if (tellServer) {
     localStorage.removeItem('tap.radar');
     api('DELETE', '/v1/radar').catch(() => {});
@@ -243,10 +244,12 @@ async function radarTick() {
       S.radar.more = res.more || 0;
       S.radar.around = res.around || 0;
       S.radar.status = 'on';
+    } else if (!S.hidden) {
+      api('DELETE', '/v1/radar').catch(() => {}); // turned off while this was on its way, which put us back
     }
-    S.hidden = false;
+    S.hidden = '';
   } catch (e) {
-    if (e.code !== 'hidden' && S.radar.on) S.radar.status = 'trouble';
+    if (!S.hidden && S.radar.on) S.radar.status = 'trouble';
   } finally {
     radarBusy = false;
   }
@@ -261,7 +264,7 @@ const onRadar = (device) => S.radar.people.find((x) => x.device === device);
 let inboxBusy = false;
 let inboxFails = 0;
 async function inboxTick() {
-  if (inboxBusy || !S.me || S.elsewhere) return;
+  if (inboxBusy || !S.me || S.elsewhere || !agreed()) return;
   inboxBusy = true;
   let got = false;
   let received = 0;
@@ -278,6 +281,7 @@ async function inboxTick() {
   if (received) await saveNow(); // keep it before telling them we have it
   for (const a of acks.values()) sendQuietly(a, { t: 'ack', ids: a.ids.slice(0, 100) });
   if (await retryTick()) save();
+  await sendReports();
   inboxBusy = false;
   if (expireAsks()) got = true;
   if (got) changed();
@@ -466,6 +470,7 @@ async function accept(p) {
 
 function decline(p) {
   delete S.peers[p.device];
+  if (S.chat === p.device) S.chat = null;
   changed();
   sendQuietly(p, { t: 'decline' });
 }
@@ -692,21 +697,50 @@ function ask(title, body, label, onYes) {
 }
 
 function report(p) {
-  ask(`Report ${p.name}?`, `They’ll be blocked on this phone. If a few people report them, they’re off the radar for a day. Something serious? Take screenshots and email ${CONTACT}. In danger, call 911.`, 'Report and block', () => doReport(p));
+  // We can't see who anyone is, so an email about someone needs their phone ID,
+  // and it's gone from this phone once they're blocked.
+  const about = `mailto:${CONTACT}?subject=${encodeURIComponent('Tap safety report')}&body=${encodeURIComponent(`About: ${p.name}\nTheir phone ID: ${p.device}\n\nWhat happened, when, and roughly where:\n\n(Attach screenshots if you have them.)\n`)}`;
+  ask(`Report ${p.name}?`, [
+    'They’ll be blocked on this phone and your chat with them deleted. If a few people report them, they’re off the radar for a day.',
+    h('span', { class: 'sheet-more' }, 'Something serious? Take screenshots, then ', h('a', { href: about }, 'email us'), ' first. In danger, call 911 or your local emergency number.'),
+  ], 'Report and block', () => doReport(p));
 }
 
 function doReport(p) {
-  api('POST', '/v1/report', { about: p.device }).catch(() => {});
+  if (!S.reports.includes(p.device)) S.reports.push(p.device);
   if (!S.blocks.includes(p.device)) S.blocks.push(p.device);
   S.radar.people = S.radar.people.filter((x) => x.device !== p.device);
   leave(p);
   toast(`Reported and blocked ${p.name}.`);
+  sendReports();
+}
+
+// Reports wait on this phone until the server has them, so one made with no
+// signal still counts.
+let reporting = false;
+async function sendReports() {
+  if (reporting) return;
+  reporting = true;
+  try {
+    for (const about of [...S.reports]) {
+      try {
+        await api('POST', '/v1/report', { about });
+      } catch (e) {
+        if (!['bad_report', 'blocked'].includes(e.code)) break; // no signal or a busy server: next time
+      }
+      S.reports = S.reports.filter((d) => d !== about);
+      save();
+    }
+  } finally {
+    reporting = false;
+  }
 }
 
 function problem(e) {
   return {
     rate_limited: 'Slow down a little.',
     hidden: 'Several people reported this phone, so it’s off the radar for a day.',
+    blocked: 'This phone has been removed from Tap.',
     bad_payload: 'That message is too long.',
   }[e.code] || 'Couldn’t reach them. Check your connection.';
 }
@@ -831,6 +865,7 @@ function render() {
   let screen;
   if (S.elsewhere) screen = elsewhereScreen();
   else if (!S.me) screen = onboarding();
+  else if (!agreed()) screen = agreeScreen();
   else if (chat) screen = chatScreen(chat);
   else if (S.you) screen = youScreen();
   else screen = tabbed();
@@ -857,6 +892,11 @@ function render() {
 
 let draft = { name: '', adult: false };
 const CONTACT = 'rohith.illuri@gmail.com';
+// The version of the Terms and Community rules people agree to. Change it
+// (and the date on the pages) when they change in a way that matters: everyone
+// is shown the new ones, and agrees, before Tap goes on.
+const TERMS = '2026-12-26';
+const agreed = () => S.me?.terms === TERMS;
 const page = (href, text) => h('a', { href, target: '_blank', rel: 'noopener' }, text);
 
 function onboarding() {
@@ -869,7 +909,7 @@ function onboarding() {
       go.disabled = true;
       go.textContent = 'Starting…';
       const id = await newIdentity();
-      const me = { ...id, name: cleanName(draft.name) };
+      const me = { ...id, name: cleanName(draft.name), terms: TERMS };
       await store('me', me);
       S.me = me;
       S.game = await thisWeek(null, S.me.device);
@@ -887,6 +927,25 @@ function onboarding() {
   go,
   h('p', { class: 'fine' }, 'No account. No phone number.', h('br'), 'Your chats stay on this phone. We keep nothing.', h('br'), page('privacy.html', 'Privacy policy'), ' · ', page('safety.html', 'Safety')));
   return [h('div', { class: 'screen' }, form)];
+}
+
+// For people who joined before these Terms.
+function agreeScreen() {
+  const go = h('button', {
+    class: 'go', onclick: async () => {
+      go.disabled = true;
+      S.me.terms = TERMS;
+      await store('me', S.me);
+      await start();
+    },
+  }, 'Agree and continue');
+  return [h('div', { class: 'screen' }, h('div', { class: 'start' },
+    h('div', { class: 'radar mini idle' }),
+    h('h2', { class: 'title' }, 'Before you go on'),
+    h('p', { class: 'lede' }, 'Tap now has ', page('terms.html', 'Terms'), ' and ', page('rules.html', 'Community rules'), '. Please read them. To keep using Tap you need to be 18 or older and agree to them.'),
+    go,
+    h('p', { class: 'fine' }, page('privacy.html', 'Privacy policy'), ' · ', page('safety.html', 'Safety')),
+    h('button', { class: 'link', onclick: deleteEverything }, 'No thanks, delete everything')))];
 }
 
 function tabbed() {
@@ -912,6 +971,16 @@ function tabbed() {
 // sweep that never stopped would be.
 const sweep = () => h('div', { class: 'sweep', style: `animation-delay:-${(performance.now() % 4000) / 1000}s` });
 
+// Tapping someone's request opens it, where they can also be reported.
+function requestRow(p) {
+  return h('div', { class: 'row incoming' }, avatar(p.name),
+    h('button', { class: 'body row-open', 'aria-label': `See ${p.name}’s request`, onclick: () => openChat(p) },
+      h('span', { class: 'name' }, p.name), h('span', { class: 'meta' }, 'Tap to see more')),
+    h('span', { class: 'row-buttons' },
+      h('button', { class: 'icon-btn', 'aria-label': `Decline ${p.name}`, onclick: () => decline(p) }, '✕'),
+      h('button', { class: 'pill hot', onclick: () => accept(p) }, 'Accept')));
+}
+
 function personRow(person, meta, cls, ...actions) {
   return h('div', { class: `row ${cls || ''}` }, avatar(person.name, '', '', S.peers[person.device]?.state === 'connected' ? S.peers[person.device].photo : ''),
     h('div', { class: 'body' }, h('div', { class: 'name' }, person.name), h('div', { class: 'meta' }, meta)),
@@ -931,7 +1000,9 @@ function radarScreen() {
   if (S.hidden) {
     return [h('div', { class: 'hero-block' }, h('div', { class: 'radar idle' }),
       h('h2', { class: 'title' }, 'Off the radar'),
-      h('p', { class: 'sub' }, 'Several people reported this phone, so it’s hidden for a day. You can still talk to your People.'))];
+      h('p', { class: 'sub' }, S.hidden === 'blocked'
+        ? ['This phone was removed from Tap for breaking the ', page('rules.html', 'Community rules'), '. If you think that’s a mistake, email ', h('a', { href: `mailto:${CONTACT}?subject=Tap&body=${encodeURIComponent(`My phone ID: ${S.me.device}`)}` }, CONTACT), '.']
+        : 'Several people reported this phone, so it’s hidden, and can’t send messages, for a day.'))];
   }
   if (!r.on) {
     const why = {
@@ -1018,9 +1089,7 @@ function incomingSection() {
   if (!incoming.length) return null;
   return h('div', { class: 'list' },
     h('div', { class: 'section' }, 'Wants to connect'),
-    incoming.map((p) => personRow(p, 'Sent a connect request', 'incoming',
-      h('button', { class: 'icon-btn', 'aria-label': `Decline ${p.name}`, onclick: () => decline(p) }, '✕'),
-      h('button', { class: 'pill hot', onclick: () => accept(p) }, 'Accept'))));
+    incoming.map(requestRow));
 }
 
 function openChat(p) {
@@ -1079,7 +1148,7 @@ function chatScreen(p) {
     h('div', { class: 'body' }, h('div', { class: 'name' }, p.name), h('div', { class: 'meta' }, status)),
     h('details', { class: 'menu', open: S.menu, ontoggle: (e) => { S.menu = e.target.open; } }, h('summary', { 'aria-label': 'More', class: 'icon-btn' }, icon('more')),
       h('div', { class: 'menu-items' },
-        h('button', { onclick: () => { S.menu = false; leave(p); } }, p.state === 'connected' ? 'Remove from People' : 'Cancel request'),
+        h('button', { onclick: () => { S.menu = false; if (p.state === 'incoming') decline(p); else leave(p); } }, { connected: 'Remove from People', incoming: 'Decline request' }[p.state] || 'Cancel request'),
         h('button', { class: 'danger', onclick: () => { S.menu = false; report(p); } }, 'Report and block'))));
 
   const before = shownMsgs[p.device] ?? p.msgs.length;
@@ -1422,12 +1491,13 @@ async function start() {
     const data = (await load('data')) || {};
     S.peers = data.peers || {};
     S.blocks = data.blocks || [];
+    S.reports = data.reports || [];
     S.game = data.game || null;
     S.career = data.career || freshCareer();
   } catch {
     S.me = null; // no IndexedDB (some private modes): start fresh
   }
-  if (S.me) {
+  if (S.me && agreed()) {
     await refreshWeek();
     expireAsks();
     // Older versions had a chat step before connecting. Anyone you were chatting
@@ -1442,7 +1512,7 @@ async function start() {
   render();
   clearInterval(weekTimer);
   weekTimer = setInterval(async () => { // a new week can start while the app is open
-    if (S.me && S.game && !S.elsewhere) {
+    if (agreed() && S.game && !S.elsewhere) {
       const before = [S.game, S.career?.dare?.day];
       await refreshWeek();
       if (S.game !== before[0] || S.career.dare?.day !== before[1]) changed(); // a new day or week began
@@ -1452,7 +1522,7 @@ async function start() {
 
 // Back online: don't wait out the slow-down.
 window.addEventListener('online', () => {
-  if (!S.me || S.elsewhere) return;
+  if (!S.me || S.elsewhere || !agreed()) return;
   inboxFails = 0;
   inboxTick();
   radarTick();

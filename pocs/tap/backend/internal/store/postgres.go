@@ -223,9 +223,13 @@ func (t *pgTx) PresenceNear(minLat, maxLat, minLon, maxLon float64, since time.T
 	return out
 }
 
-func (t *pgTx) CountPresenceNear(minLat, maxLat, minLon, maxLon float64, since time.Time) int {
-	return t.count(`SELECT count(*) FROM presence WHERE updated_at >= $1 AND lat BETWEEN $2 AND $3 AND lon BETWEEN $4 AND $5`,
-		since, minLat, maxLat, minLon, maxLon)
+func (p *Postgres) CountNear(minLat, maxLat, minLon, maxLon float64, since time.Time) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	var n int
+	err := p.pool.QueryRow(ctx, `SELECT count(*) FROM presence WHERE updated_at >= $1 AND lat BETWEEN $2 AND $3 AND lon BETWEEN $4 AND $5`,
+		since, minLat, maxLat, minLon, maxLon).Scan(&n)
+	return n, err
 }
 
 func (t *pgTx) PutMail(m Mail) {
