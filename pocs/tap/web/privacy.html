@@ -31,10 +31,12 @@
 <h2>On our server (short-lived)</h2>
 <table>
   <tr><th>What</th><th>Why</th><th>How long</th></tr>
-  <tr><td><b>Radar presence</b>: a random phone ID, your public keys, your first name, and a map cell of about 38 × 19 m, worked out on your phone from your location</td><td>So people within about 100 m can see you while your radar is on, and so we can count how many people are around</td><td>Hidden from everyone 30 seconds after your phone last updated it, then erased. Erased at once when you turn the radar off</td></tr>
+  <tr><td><b>Radar presence</b>: a random phone ID, your public keys, your first name, and a map cell of about 38 × 19 m, worked out on your phone from your location; plus a network fingerprint (explained below)</td><td>So people within about 100 m can see you while your radar is on, and so we can count how many people are around</td><td>Hidden from everyone 30 seconds after your phone last updated it, then erased. Erased at once when you turn the radar off</td></tr>
   <tr><td><b>Sealed messages</b>: requests, messages, voice clips, photos and receipts, encrypted on your phone so only the other phone can open them; plus both phone IDs, the sender’s public key and the time</td><td>To hand them over when the other phone next checks in</td><td>The content is wiped the moment it’s delivered. Everything else expires after 10 minutes</td></tr>
-  <tr><td><b>Reports</b>: the reporting phone’s ID, the reported phone’s ID and the time</td><td>To take a phone that several people report off the radar for a day</td><td>Expires after 24 hours</td></tr>
+  <tr><td><b>Reports</b>: the reporting phone’s ID, the reported phone’s ID, the reporter’s network fingerprint and the time</td><td>To take a phone that several people report off the radar for a day</td><td>Expires after 24 hours</td></tr>
+  <tr><td><b>Limits</b>: how often a phone or a network has appeared on the radar, sent messages or reported someone, under a fingerprint of its phone ID or network</td><td>To stop floods of fake phones, spam and false reports</td><td>Expires after an hour at most</td></tr>
 </table>
+<p><b>Network fingerprint.</b> When your phone talks to our server, the server turns your IP address into a scrambled code using a secret key, and keeps only the code. Phones on the same Wi-Fi get the same code. It tells us that several phones share a network, not which network or where it is. We never store the IP address itself or show the code to anyone.</p>
 <p>Expired rows are erased by the next request anyone’s phone makes to Tap, usually within seconds. If nobody is using Tap, they wait, unused, until somebody does. Our database provider may also keep a short recovery history of recent changes under its own policies.</p>
 <p>If we remove a phone from Tap for breaking the rules, we keep its phone ID, and nothing else, on a block list.</p>
 <p>We cannot read your messages, listen to your voice clips or see your photo. We do not know your exact location: your phone rounds it to that map cell before sending. Other people are shown only “right here” or “nearby”, though someone faking their own location could narrow you down to about one map cell.</p>
@@ -52,7 +54,7 @@
 
 <h2>Other companies involved</h2>
 <ul>
-  <li><b>Vercel</b> runs our server. Like any web host it records basic request logs (such as IP address, browser type, the address requested and the time) for security and operations, kept for a limited period under its own policies. Our own code does not store IP addresses or log messages.</li>
+  <li><b>Vercel</b> runs our server. Like any web host it records basic request logs (such as IP address, browser type, the address requested and the time) for security and operations, kept for a limited period under its own policies. Our own code turns your IP address into the network fingerprint described above and does not store the address or log messages.</li>
   <li><b>Neon</b> runs the database that holds the short-lived rows above.</li>
   <li>Your browser, and on some phones your operating system’s share sheet or clipboard if you use “Invite”.</li>
 </ul>

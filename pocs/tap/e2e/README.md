@@ -31,7 +31,9 @@ TAP_E2E_PG='postgres://postgres@localhost:5432/tap_e2e?sslmode=disable' e2e/run.
 
 It needs Go, `psql`, Node with `playwright` (and Chromium installed), and an
 empty database whose name ends in `_e2e` — its public schema is wiped.
-To rerun one scenario, set `TAP_E2E_ONLY` to the start of its name, e.g. `TAP_E2E_ONLY=17.`.
+To rerun one scenario, set `TAP_E2E_ONLY` to the start of its name, e.g. `TAP_E2E_ONLY=17.`,
+or several: `TAP_E2E_ONLY=8.,17.`. To run parts side by side, give each its own
+database, `TAP_E2E_OUT` and `TAP_E2E_PORT` (it uses that port and the next).
 
 Screenshots of failures and `results.json` land in `$TAP_E2E_OUT`
 (default `$TMPDIR/tap-e2e`). It takes about five minutes, because some checks

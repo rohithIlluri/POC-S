@@ -8,7 +8,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const BASES = ['http://localhost:8090/', 'http://localhost:8091/'];
+const PORT = Number(process.env.TAP_E2E_PORT || 8090);
+const BASES = [`http://localhost:${PORT}/`, `http://localhost:${PORT + 1}/`];
 const OUT = process.env.TAP_E2E_OUT || path.join(os.tmpdir(), 'tap-e2e');
 const PG = process.env.TAP_E2E_PG;
 if (!PG || !/_e2e$/.test(PG.split('?')[0])) throw new Error('TAP_E2E_PG must be the URL of a database whose name ends in _e2e');
@@ -33,7 +34,7 @@ const phones = [];
 
 async function phone(name, lat, lon, opts = {}) {
   const base = opts.base || BASES[nextBase++ % 2];
-  const ctx = await browser.newContext({ viewport: { width: 390, height: 780 }, geolocation: { latitude: lat, longitude: lon }, permissions: ['geolocation', 'microphone', 'clipboard-read', 'clipboard-write'], acceptDownloads: true });
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 780 }, geolocation: { latitude: lat, longitude: lon }, permissions: ['geolocation', 'microphone', 'clipboard-read', 'clipboard-write'], acceptDownloads: true, extraHTTPHeaders: { 'X-Forwarded-For': opts.ip || `10.77.${phones.length >> 8}.${phones.length & 255}` } });
   const page = await ctx.newPage();
   const p = { name, ctx, page, base, errors: [], headers: [], lat, lon };
   page.on('pageerror', (e) => p.errors.push('pageerror: ' + e.message));
@@ -131,9 +132,9 @@ async function outbreak(p) {
   return { state, allies: stats[0], bitten: stats[1], cured: stats[2] };
 }
 
-const ONLY = process.env.TAP_E2E_ONLY; // e.g. TAP_E2E_ONLY=17. to rerun one scenario
+const ONLY = (process.env.TAP_E2E_ONLY || '').split(',').filter(Boolean); // e.g. TAP_E2E_ONLY=8.,17. to run only those
 async function scenario(name, fn) {
-  if (ONLY && !name.startsWith(ONLY)) return;
+  if (ONLY.length && !ONLY.some((o) => name.startsWith(o))) return;
   current = name;
   console.log(`\n▶ ${name}`);
   const before = phones.length;
@@ -203,7 +204,7 @@ async function scenario(name, fn) {
     const pres = rows('select name, geohash from presence order by name');
     check('server keeps only name + 8-char cell per radar-on phone', pres.length === 4 && pres.every((r) => /^[A-Za-z]+\|[0-9b-hjkmnp-z]{8}$/.test(r)), pres.join(' ; '));
     const cols = rows("select column_name from information_schema.columns where table_name='presence' order by 1").join(',');
-    check('presence table has no IP, phone number, email or device-model column', cols === 'bind,box_key,device,geohash,lat,lon,name,sign_key,updated_at', cols);
+    check('presence table has no IP (only a network fingerprint), phone number, email or device-model column', cols === 'bind,box_key,device,geohash,lat,lon,name,net,sign_key,updated_at', cols);
     await ben.page.click('text=Turn off radar');
     await sleep(800);
     check('turning the radar off deletes the row at once', count('presence', `name='Ben'`) === 0);
@@ -288,7 +289,7 @@ async function scenario(name, fn) {
 
     // what does the server hold now?
     await sleep(2500);
-    const dump = rows(`select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t`).join('\n');
+    const dump = rows(`select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t union all select row_to_json(t)::text from rates t`).join('\n');
     const wire = everyBody.join('\n');
     for (const m of [M1, M2, M3, 'purple', 'evil.test']) {
       check(`"${m}" appears nowhere in the database`, !dump.includes(m));
@@ -452,7 +453,7 @@ async function scenario(name, fn) {
       check(`after ${i + 1} report(s) the server holds ${i + 1} anonymous row(s)`, reps === i + 1, String(reps));
       if (i < 2) check(`Zed is still visible to others after ${i + 1} report(s)`, (await blip(watcher, 'Zed').count()) === 1);
     }
-    check('reports hold only reporter fingerprint → reported fingerprint → time', rows("select column_name from information_schema.columns where table_name='reports' order by 1").join(',') === 'about,at,reporter');
+    check('reports hold only reporter → reported → time, all fingerprints', rows("select column_name from information_schema.columns where table_name='reports' order by 1").join(',') === 'about,at,net,reporter' && rows('select net from reports').every((n) => /^[A-Za-z0-9_-]{22}$/.test(n)));
     check('reporter ids are fingerprints, not names', rows('select reporter from reports').every((r) => /^[A-Za-z0-9_-]{22}$/.test(r)));
     await watcher.page.waitForFunction(() => !document.querySelector('.blip[aria-label^="Zed:"]'), null, { timeout: 15000 });
     check('with 3 reporters Zed drops off the radar for everyone', (await blip(watcher, 'Zed').count()) === 0);
@@ -630,7 +631,7 @@ async function scenario(name, fn) {
     const health = await get('/healthz');
     check('/healthz reports the shared store', JSON.parse(health.t).store === 'postgres');
     check('no admin or debug endpoints exist', (await get('/admin')).r.status === 404 && (await get('/v1/status')).r.status === 404 && (await get('/debug/pprof/')).r.status === 404);
-    check('whole database is just presence, mail, reports (+ migrations)', rows("select table_name from information_schema.tables where table_schema='public' order by 1").join(',') === 'mail,presence,reports,schema_migrations');
+    check('whole database is just presence, mail, reports, rates (+ migrations)', rows("select table_name from information_schema.tables where table_schema='public' order by 1").join(',') === 'mail,presence,rates,reports,schema_migrations');
   });
 
   await scenario('14. Fast and sturdy: caching, no signal, and a connection that hangs', async () => {
@@ -732,7 +733,7 @@ async function scenario(name, fn) {
 
     // rank only ever goes up, and none of it travels to the server
     check('the secret role, rank and badges never crossed the wire', !/sleeper|medic|"role"|badge|"xp"/i.test(everyBody.join('\n')));
-    check('and the server’s tables hold none of it', !/sleeper|medic|badge/i.test(rows("select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t").join('\n')));
+    check('and the server’s tables hold none of it', !/sleeper|medic|badge/i.test(rows("select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t union all select row_to_json(t)::text from rates t").join('\n')));
   });
 
   await scenario('16. Voice messages and profile photos', async () => {
@@ -819,7 +820,7 @@ async function scenario(name, fn) {
     await ben.page.waitForSelector('.chat-head .avatar:not(.has-photo)', { timeout: 20000 });
     check('removing it takes it away from them', true);
     check('no photo crossed the wire unsealed', !everyBody.join('\n').includes('data:image/jpeg'));
-    check('and no voice or photo is in the server’s tables', !/GkXfo|data:image/.test(rows("select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t").join('\n')));
+    check('and no voice or photo is in the server’s tables', !/GkXfo|data:image/.test(rows("select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t union all select row_to_json(t)::text from rates t").join('\n')));
   });
 
   await scenario('17. An empty radar is not a dead end: signs of life, invites, safety', async () => {
@@ -928,21 +929,56 @@ async function scenario(name, fn) {
     check('a phone the operator removed is told, with a way to appeal', decodeURIComponent(await cad.page.getAttribute('.hero-block a[href^="mailto:"]', 'href')).includes(cadId));
   });
 
+  await scenario('20. Limits: a network can’t gang up on someone, and Tap explains itself', async () => {
+    const tia = await phone('Tia', L(33), LON), seer = await phone('Uma', L(33) + 0.0003, LON);
+    await on(tia); await on(seer);
+    await waitBlip(seer, 'Tia');
+    const id = await deviceOf(tia);
+    for (let i = 0; i < 4; i++) {
+      const troll = await phone(`T${i}`, L(33) + 0.0002, LON, { ip: '203.0.113.50' });
+      await on(troll);
+      await waitBlip(troll, 'Tia');
+      await troll.page.evaluate(() => 0);
+      await blip(troll, 'Tia').dispatchEvent('click');
+      await tia.page.waitForSelector(`.row.incoming:has-text("T${i}")`);
+      await tab(troll, 'Chats');
+      await troll.page.click('button.row:has-text("Tia")');
+      await menu(troll, 'Report and block');
+      await troll.page.click('.sheet button.danger-fill');
+      for (let k = 0; k < 20 && count('reports', `about = '${id}'`) <= i; k++) await sleep(250);
+    }
+    check('four phones on one network have reported her', count('reports', `about = '${id}'`) === 4);
+    await sleep(6000);
+    check('and she is still on the radar', (await blip(seer, 'Tia').count()) === 1);
+
+    tia.expectErrors = true;
+    const refuse = (code) => tia.page.route('**/v1/radar', (r) => r.fulfill({ status: 429, contentType: 'application/json', body: JSON.stringify({ code, error: 'x' }) }));
+    await refuse('network_full');
+    await tia.page.waitForSelector('.radar-hint:has-text("mobile data")', { timeout: 15000 });
+    check('a full network says what to do about it', true);
+    await tia.page.unroute('**/v1/radar'); await refuse('rate_limited');
+    await tia.page.waitForSelector('.radar-hint:has-text("carries on by itself")', { timeout: 15000 });
+    await tia.page.unroute('**/v1/radar');
+    await waitBlip(tia, 'Uma');
+    check('and a phone told to slow down recovers by itself', true);
+  });
+
   // final accounting
   current = 'Final';
   console.log('\n▶ Final: what is left on the server');
   for (const p of phones) await p.ctx.close().catch(() => {});
   await sleep(500);
-  const dumpAll = () => rows(`select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t`).join('\n');
+  const dumpAll = () => rows(`select row_to_json(t)::text from presence t union all select row_to_json(t)::text from mail t union all select row_to_json(t)::text from reports t union all select row_to_json(t)::text from rates t`).join('\n');
   console.log('   right after the tests:', JSON.stringify({ presence: count('presence'), mail: count('mail'), 'mail with content': count('mail', "payload <> ''"), reports: count('reports') }));
+  check('and no IP address', !/10\.77\.\d|127\.0\.0/.test(dumpAll()));
   check('no chat text anywhere in the database', !/keep-this-line|two-tab|sent from|zebra|purple|mango|warmup|last-words|from-the-new|we both waved|hi back/.test(dumpAll()));
-  psql("update presence set updated_at = now() - interval '40 seconds'; update mail set created_at = now() - interval '11 minutes'; update reports set at = now() - interval '25 hours'");
+  psql("update presence set updated_at = now() - interval '40 seconds'; update mail set created_at = now() - interval '11 minutes'; update reports set at = now() - interval '25 hours'; update rates set ends = now() - interval '1 second'");
   await sleep(16000);                                      // one sweep interval
   await fetch(BASES[0] + 'healthz');                       // any request at all triggers the sweep
   await sleep(1000);
-  const left = { presence: count('presence'), mail: count('mail'), reports: count('reports') };
+  const left = { presence: count('presence'), mail: count('mail'), reports: count('reports'), rates: count('rates') };
   console.log('   after one more request past the expiry times:', JSON.stringify(left));
-  check('once everything has expired, one request of any kind leaves the database completely empty', left.presence + left.mail + left.reports === 0, JSON.stringify(left));
+  check('once everything has expired, one request of any kind leaves the database completely empty', left.presence + left.mail + left.reports + left.rates === 0, JSON.stringify(left));
 
   await browser.close();
   const fails = results.filter((r) => !r.ok);

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -48,6 +49,7 @@ func newServer(t *testing.T, c *clock, mutate func(*relay.Config)) *httptest.Ser
 	t.Helper()
 	cfg := relay.DefaultConfig()
 	cfg.Logf = t.Logf
+	cfg.TrustProxy = true
 	if c != nil {
 		cfg.Now = c.Now
 	}
@@ -69,6 +71,7 @@ type phone struct {
 	box    string // a public key for the radar; tests never decrypt
 	bind   string
 	device string
+	ip     string // each phone is on its own network unless a test says otherwise
 	clock  func() time.Time
 }
 
@@ -92,12 +95,16 @@ func (p *phone) sign(msg string) string {
 	return b64.EncodeToString(sig)
 }
 
+var phones atomic.Uint32
+
 func newPhone(t *testing.T, ts *httptest.Server, name string) *phone {
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	boxKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	p := &phone{t: t, base: ts.URL, name: name, key: key, keyB64: pub(key), box: pub(boxKey), clock: time.Now}
 	p.bind = p.sign(p.box)
 	p.device = relay.DeviceID(p.keyB64)
+	n := phones.Add(1)
+	p.ip = fmt.Sprintf("10.%d.%d.%d", n>>16&255, n>>8&255, n&255)
 	return p
 }
 
@@ -117,6 +124,7 @@ func (p *phone) do(method, path string, body, out any) error {
 	ms := strconv.FormatInt(p.clock().UnixMilli(), 10)
 	sum := sha256.Sum256(raw)
 	req.Header.Set("X-Tap-Key", p.keyB64)
+	req.Header.Set("X-Forwarded-For", p.ip)
 	req.Header.Set("X-Tap-Time", ms)
 	req.Header.Set("X-Tap-Sig", p.sign(method+"\n"+path+"\n"+ms+"\n"+b64.EncodeToString(sum[:])))
 	res, err := http.DefaultClient.Do(req)
@@ -365,7 +373,11 @@ func (oneLetter) TakeMail(string) []store.Mail {
 	return []store.Mail{{From: "a", FromKey: "k", Payload: "hello", CreatedAt: time.Unix(0, 0)}}
 }
 
-func (oneLetter) Forget(_, _, _ time.Time) {}
+func (oneLetter) Forget(_, _, _, _ time.Time) {}
+
+func (twice) CountNet(_, _ string, _ time.Time) (int, error) { return 0, nil }
+
+func (twice) Take(string, int, time.Duration, time.Time) (int, error) { return 0, nil }
 
 func (twice) CountNear(_, _, _, _ float64, _ time.Time) (int, error) { return 0, nil }
 
@@ -389,12 +401,12 @@ func TestARetriedInboxDoesNotRepeatMail(t *testing.T) {
 func TestRadarCapsAtTheNearest30(t *testing.T) {
 	ts := newServer(t, &clock{}, nil)
 	const crowd = 120
-	phones := make([]*phone, crowd)
-	for i := range phones {
-		phones[i] = newPhone(t, ts, fmt.Sprintf("P%d", i))
-		phones[i].radar("9yzgez3k")
+	crowded := make([]*phone, crowd)
+	for i := range crowded {
+		crowded[i] = newPhone(t, ts, fmt.Sprintf("P%d", i))
+		crowded[i].radar("9yzgez3k")
 	}
-	for _, p := range phones[:10] {
+	for _, p := range crowded[:10] {
 		var v struct {
 			People []person
 			More   int
@@ -498,7 +510,7 @@ func TestABlockedPhoneIsOutButCanStillLeave(t *testing.T) {
 	}
 }
 
-// Everyone in one neighbourhood polls at once, through several server
+// Everyone in one neighbourhood, all on one Wi-Fi, polls at once, through several server
 // instances sharing one database, as in production. The wide "people around"
 // count must not make their transactions conflict: under load that
 // turned radar calls into errors. Only Postgres has this problem.
@@ -516,6 +528,7 @@ func TestABusyNeighbourhoodDoesNotFightItself(t *testing.T) {
 		t.Cleanup(pg.Close)
 		cfg := relay.DefaultConfig()
 		cfg.Logf = func(string, ...any) {}
+		cfg.TrustProxy = true
 		ts := httptest.NewServer(relay.New(cfg, pg))
 		t.Cleanup(ts.Close)
 		servers = append(servers, ts)
@@ -523,8 +536,11 @@ func TestABusyNeighbourhoodDoesNotFightItself(t *testing.T) {
 	lat, lon := geo.GeohashCenter("9yzgez3k")
 	var wg sync.WaitGroup
 	errs := make(chan error, 1500)
+	now := time.Now().UnixMilli() // a fresh address each run: this database is shared
+	wifi := fmt.Sprintf("10.%d.%d.%d", now>>16&255, now>>8&255, now&255)
 	for i := 0; i < 150; i++ {
 		p := newPhone(t, servers[i%len(servers)], fmt.Sprintf("P%d", i))
+		p.ip = wifi
 		gh := geo.Geohash(lat+float64(i/12)*0.0015, lon+float64(i%12)*0.0015, 8)
 		wg.Add(1)
 		go func() {

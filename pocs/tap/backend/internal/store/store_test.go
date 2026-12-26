@@ -36,7 +36,7 @@ func TestPresence(t *testing.T) {
 			t.Fatalf("only a is fresh: %+v", got)
 		}
 		x.DeletePresence("a")
-		x.Forget(t0.Add(time.Minute), t0, t0) // drops b's stale presence too
+		x.Forget(t0.Add(time.Minute), t0, t0, t0) // drops b's stale presence too
 		if got := x.PresenceNear(-90, 90, -180, 180, time.Time{}); len(got) != 0 {
 			t.Fatalf("presence should be gone: %+v", got)
 		}
@@ -61,7 +61,7 @@ func TestMailIsEmptiedOnDelivery(t *testing.T) {
 		if n := x.SentSince("a", t0); n != 3 {
 			t.Fatalf("sent since = %d", n)
 		}
-		x.Forget(t0, t0.Add(500*time.Millisecond), t0)
+		x.Forget(t0, t0.Add(500*time.Millisecond), t0, t0)
 		if n := x.SentSince("a", time.Time{}); n != 1 {
 			t.Fatalf("after forgetting old mail: %d", n)
 		}
@@ -74,17 +74,17 @@ func TestMailIsEmptiedOnDelivery(t *testing.T) {
 func TestReports(t *testing.T) {
 	st := storetest.New(t)
 	tx(t, st, func(x store.Tx) {
-		x.PutReport("a", "z", t0)
-		x.PutReport("a", "z", t0.Add(time.Hour)) // the same reporter twice counts once
-		x.PutReport("b", "z", t0)
-		x.PutReport("c", "y", t0)
+		x.PutReport("a", "z", "", t0)
+		x.PutReport("a", "z", "", t0.Add(time.Hour)) // the same reporter twice counts once
+		x.PutReport("b", "z", "", t0)
+		x.PutReport("c", "y", "", t0)
 	})
 	tx(t, st, func(x store.Tx) {
-		if n := x.Reporters("z", t0); n != 2 {
+		if n := x.Reporters("z", t0, 2); n != 2 {
 			t.Fatalf("reporters of z = %d", n)
 		}
-		x.Forget(t0, t0, t0.Add(time.Minute))
-		if n := x.Reporters("z", time.Time{}); n != 1 {
+		x.Forget(t0, t0, t0.Add(time.Minute), t0)
+		if n := x.Reporters("z", time.Time{}, 2); n != 1 {
 			t.Fatalf("after 24 h only the refreshed report stays: %d", n)
 		}
 	})
@@ -165,5 +165,52 @@ func TestMailUnderConcurrencyIsDeliveredExactlyOnce(t *testing.T) {
 		if n != 1 {
 			t.Fatalf("%s: %s delivered %d times", storetest.Kind(), k, n)
 		}
+	}
+}
+
+func TestReportsFromOneNetworkCountOnlySoOften(t *testing.T) {
+	tx(t, storetest.New(t), func(x store.Tx) {
+		for _, r := range []string{"a", "b", "c", "d"} {
+			x.PutReport(r, "z", "wifi", t0)
+		}
+		if n := x.Reporters("z", t0, 2); n != 2 {
+			t.Fatalf("four from one network count as %d, want 2", n)
+		}
+		x.PutReport("e", "z", "lte", t0)
+		x.PutReport("f", "z", "", t0)
+		x.PutReport("g", "z", "", t0)
+		x.PutReport("h", "z", "", t0) // unknown networks are never lumped together
+		if n := x.Reporters("z", t0, 2); n != 6 {
+			t.Fatalf("got %d, want 6", n)
+		}
+		if n := x.Reporters("z", t0, 0); n != 8 {
+			t.Fatalf("no cap: got %d, want 8", n)
+		}
+	})
+}
+
+func TestTakeCountsWithinAWindow(t *testing.T) {
+	st := storetest.New(t)
+	take := func(key string, n int, at time.Time) int {
+		used, err := st.Take(key, n, time.Minute, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return used
+	}
+	if a, b, c := take("k", 1, t0), take("k", 5, t0.Add(30*time.Second)), take("other", 1, t0); a != 1 || b != 6 || c != 1 {
+		t.Fatalf("got %d %d %d", a, b, c)
+	}
+	if n := take("k", 2, t0.Add(time.Minute)); n != 2 {
+		t.Fatalf("a new window starts at %d, want 2", n)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); _, _ = st.Take("busy", 1, time.Minute, t0) }()
+	}
+	wg.Wait()
+	if n := take("busy", 1, t0); n != 41 {
+		t.Fatalf("40 at once then one more: %d", n)
 	}
 }

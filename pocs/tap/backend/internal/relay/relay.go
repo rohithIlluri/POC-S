@@ -42,14 +42,17 @@ type Config struct {
 	Store  string // which store, for /healthz: "memory" or "postgres"
 	Logf   func(format string, args ...any)
 
-	RadarM        float64         // how far the radar reaches
-	RadarMax      int             // how many people one radar lists, nearest first
-	AroundM       float64         // how far the "people around" count reaches: a sign of life when nobody is near
-	Fresh         time.Duration   // presence older than this is off the radar
-	MailTTL       time.Duration   // undelivered mail is deleted after this
-	MailPerMinute int             // envelopes one phone may send a minute
-	ReportWindow  time.Duration   // reports count, and are kept, this long
-	ReportsToHide int             // distinct reporters that take a phone off the radar
+	RadarM        float64       // how far the radar reaches
+	RadarMax      int           // how many people one radar lists, nearest first
+	AroundM       float64       // how far the "people around" count reaches: a sign of life when nobody is near
+	Fresh         time.Duration // presence older than this is off the radar
+	MailTTL       time.Duration // undelivered mail is deleted after this
+	MailPerMinute int           // envelopes one phone may send a minute
+	ReportWindow  time.Duration // reports count, and are kept, this long
+	ReportsToHide int           // distinct reporters that take a phone off the radar
+	Limits        Limits
+	TrustProxy    bool            // read the caller's address from the proxy's header (Vercel)
+	Secret        []byte          // keys the fingerprints of addresses; shared by instances, never stored
 	Blocked       map[string]bool // device ids the operator has removed from Tap
 	MaxSkew       time.Duration   // allowed clock difference on signed requests
 }
@@ -58,7 +61,7 @@ func DefaultConfig() Config {
 	return Config{
 		Now: time.Now, Logf: log.Printf,
 		RadarM: 100, RadarMax: 30, AroundM: 2000, Fresh: 30 * time.Second, MailTTL: 10 * time.Minute, MailPerMinute: 60,
-		ReportWindow: 24 * time.Hour, ReportsToHide: 3, MaxSkew: time.Minute,
+		ReportWindow: 24 * time.Hour, ReportsToHide: 3, MaxSkew: time.Minute, Limits: DefaultLimits(),
 	}
 }
 
@@ -122,7 +125,7 @@ func (s *Server) forgetOld() {
 	s.lastForget = now
 	s.forgetMu.Unlock()
 	if err := s.st.Tx(func(tx store.Tx) error {
-		tx.Forget(now.Add(-s.cfg.Fresh), now.Add(-s.cfg.MailTTL), now.Add(-s.cfg.ReportWindow))
+		tx.Forget(now.Add(-s.cfg.Fresh), now.Add(-s.cfg.MailTTL), now.Add(-s.cfg.ReportWindow), now)
 		return nil
 	}); err != nil {
 		s.cfg.Logf("forget: %v", err)
@@ -139,6 +142,7 @@ type person struct {
 	Bind    string `json:"bind"`
 	Near    string `json:"near"` // here | nearby
 	dist    float64
+	net     string
 }
 
 const (
@@ -171,23 +175,38 @@ func (s *Server) handleRadar(w http.ResponseWriter, r *http.Request, c caller) {
 	}
 	var people []person
 	more, around := 0, 0
-	err := s.st.Tx(func(tx store.Tx) error {
+	arrived := errors.New("arrived")
+	admitted := false
+	see := func(tx store.Tx) error {
 		now := s.cfg.Now()
 		more = 0 // a retried transaction starts over
 		if s.hidden(tx, c.device, now) {
 			return fail(403, "hidden", "several people reported this phone; it's off the radar for a day")
 		}
+		if !admitted {
+			was, ok := tx.PresenceOf(c.device)
+			if !ok || was.UpdatedAt.Before(now.Add(-s.cfg.Fresh)) || jumped(was, req.Geohash, now) {
+				return arrived
+			}
+		}
 		lat, lon := geo.GeohashCenter(req.Geohash)
 		me := store.Presence{Device: c.device, SignKey: c.keyB64, BoxKey: req.BoxKey, Bind: req.Bind, Name: name,
-			Geohash: req.Geohash, Lat: lat, Lon: lon, UpdatedAt: now}
+			Geohash: req.Geohash, Lat: lat, Lon: lon, UpdatedAt: now, Net: c.net}
 		tx.PutPresence(me)
 		people = s.nearby(tx, me, now)
 		if max := s.cfg.RadarMax; max > 0 && len(people) > max { // a crowd: the nearest are listed, the rest are only counted
 			more = len(people) - max
-			people = people[:max]
+			people = share(people, max, s.cfg.Limits.NetShare)
 		}
 		return nil
-	})
+	}
+	err := s.st.Tx(see)
+	if err == arrived { // the limits are checked outside the transaction, so phones on one network don't conflict
+		if err = s.arrive(c); err == nil {
+			admitted = true
+			err = s.st.Tx(see)
+		}
+	}
 	if err != nil {
 		s.writeErr(w, err)
 		return
@@ -211,7 +230,7 @@ func (s *Server) nearby(tx store.Tx, me store.Presence, now time.Time) []person 
 		if d <= hereM {
 			near = "here"
 		}
-		out = append(out, person{Device: p.Device, Name: p.Name, SignKey: p.SignKey, BoxKey: p.BoxKey, Bind: p.Bind, Near: near, dist: d})
+		out = append(out, person{Device: p.Device, Name: p.Name, SignKey: p.SignKey, BoxKey: p.BoxKey, Bind: p.Bind, Near: near, dist: d, net: p.Net})
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].dist < out[j].dist }) // closest first
 	return out
@@ -240,7 +259,7 @@ func (s *Server) around(geohash string) int {
 }
 
 func (s *Server) hidden(tx store.Tx, device string, now time.Time) bool {
-	return tx.Reporters(device, now.Add(-s.cfg.ReportWindow)) >= s.cfg.ReportsToHide
+	return tx.Reporters(device, now.Add(-s.cfg.ReportWindow), s.cfg.Limits.NetReports) >= s.cfg.ReportsToHide
 }
 
 func (s *Server) handleRadarOff(w http.ResponseWriter, _ *http.Request, c caller) {
@@ -272,6 +291,10 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request, c caller) {
 	}
 	if req.Payload == "" || len(req.Payload) > maxPayload {
 		s.writeErr(w, fail(400, "bad_payload", "payload must be 1 to %d bytes", maxPayload))
+		return
+	}
+	if !s.maySend(c, len(req.Payload)) {
+		s.writeErr(w, tooFast)
 		return
 	}
 	err := s.st.Tx(func(tx store.Tx) error {
@@ -325,7 +348,11 @@ func (s *Server) handleReport(w http.ResponseWriter, _ *http.Request, c caller) 
 		s.writeErr(w, fail(400, "bad_report", "about must be another phone's device id"))
 		return
 	}
-	if err := s.st.Tx(func(tx store.Tx) error { tx.PutReport(c.device, req.About, s.cfg.Now()); return nil }); err != nil {
+	if !s.mayReport(c) {
+		s.writeErr(w, tooFast)
+		return
+	}
+	if err := s.st.Tx(func(tx store.Tx) error { tx.PutReport(c.device, req.About, c.net, s.cfg.Now()); return nil }); err != nil {
 		s.writeErr(w, err)
 		return
 	}

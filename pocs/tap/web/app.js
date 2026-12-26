@@ -249,7 +249,7 @@ async function radarTick() {
     }
     S.hidden = '';
   } catch (e) {
-    if (!S.hidden && S.radar.on) S.radar.status = 'trouble';
+    if (!S.hidden && S.radar.on) S.radar.status = { rate_limited: 'slow', network_full: 'full' }[e.code] || 'trouble';
   } finally {
     radarBusy = false;
   }
@@ -895,7 +895,7 @@ const CONTACT = 'rohith.illuri@gmail.com';
 // The version of the Terms and Community rules people agree to. Change it
 // (and the date on the pages) when they change in a way that matters: everyone
 // is shown the new ones, and agrees, before Tap goes on.
-const TERMS = '2026-12-26';
+const TERMS = '2026-12-26.2';
 const agreed = () => S.me?.terms === TERMS;
 const page = (href, text) => h('a', { href, target: '_blank', rel: 'noopener' }, text);
 
@@ -929,7 +929,7 @@ function onboarding() {
   return [h('div', { class: 'screen' }, form)];
 }
 
-// For people who joined before these Terms.
+// For people who joined before these Terms or this Privacy policy.
 function agreeScreen() {
   const go = h('button', {
     class: 'go', onclick: async () => {
@@ -942,9 +942,11 @@ function agreeScreen() {
   return [h('div', { class: 'screen' }, h('div', { class: 'start' },
     h('div', { class: 'radar mini idle' }),
     h('h2', { class: 'title' }, 'Before you go on'),
-    h('p', { class: 'lede' }, 'Tap now has ', page('terms.html', 'Terms'), ' and ', page('rules.html', 'Community rules'), '. Please read them. To keep using Tap you need to be 18 or older and agree to them.'),
+    S.me.terms
+      ? h('p', { class: 'lede' }, 'Our ', page('privacy.html', 'Privacy policy'), ' changed. To stop floods of fake phones, our server now keeps a scrambled fingerprint of your network, never your IP address, for a day at most.')
+      : h('p', { class: 'lede' }, 'Tap now has ', page('terms.html', 'Terms'), ' and ', page('rules.html', 'Community rules'), '. Please read them. To keep using Tap you need to be 18 or older and agree to them.'),
     go,
-    h('p', { class: 'fine' }, page('privacy.html', 'Privacy policy'), ' · ', page('safety.html', 'Safety')),
+    h('p', { class: 'fine' }, page('terms.html', 'Terms'), ' · ', page('rules.html', 'Community rules'), ' · ', page('privacy.html', 'Privacy policy'), ' · ', page('safety.html', 'Safety')),
     h('button', { class: 'link', onclick: deleteEverything }, 'No thanks, delete everything')))];
 }
 
@@ -1035,12 +1037,16 @@ function radarScreen() {
   });
   const headline = r.status === 'locating' ? 'Finding you…'
     : r.status === 'trouble' ? 'Reconnecting…'
+      : r.status === 'slow' ? 'Taking a short break'
+      : r.status === 'full' ? 'This network is full'
       : count ? `${count} ${count === 1 ? 'person' : 'people'} nearby` : 'Nobody nearby yet';
   const listed = r.people.filter((person) => S.peers[person.device]?.state !== 'incoming');
   return [
     h('div', { class: 'radar live' }, h('div', { class: 'ring' }), sweep(), h('div', { class: 'radar-dot' }), blips),
     h('p', { class: 'radar-count' }, headline),
-    h('p', { class: 'radar-hint' }, count ? 'Tap someone to connect.' : r.status !== 'on' ? ''
+    h('p', { class: 'radar-hint' }, r.status === 'slow' ? 'The radar was turned on, or jumped to a new place, too many times. Leave it open: it carries on by itself in a few minutes.'
+      : r.status === 'full' ? 'Too many phones on this Wi-Fi have the radar open. Switch to mobile data to join in.'
+      : count ? 'Tap someone to connect.' : r.status !== 'on' ? ''
       : r.around ? `${r.around}${r.around >= 10 ? '+' : ''} ${r.around === 1 ? 'person has' : 'people have'} Tap open within 2 km. Leave this open: people appear as they come near.`
         : 'You’re the first one around here. Tap works when people near you have it open.'),
     !count && r.status === 'on' ? h('div', { class: 'center' }, h('button', { class: 'pill hot', onclick: invite }, 'Invite people nearby')) : null,

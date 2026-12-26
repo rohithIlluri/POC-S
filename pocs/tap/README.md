@@ -68,17 +68,18 @@ The server is a switchboard and only ever holds short-lived rows:
 
 | What | Held for | Why |
 |---|---|---|
-| Radar presence: device key, first name, geohash-8 cell | 30 s after the last ping, or until the radar is turned off | so people nearby can see you |
+| Radar presence: device key, first name, geohash-8 cell, network fingerprint | 30 s after the last ping, or until the radar is turned off | so people nearby can see you |
 | Sealed messages (text, voice, photos) | until delivered, then emptied; deleted after 10 min | so a message can wait for the other phone's next poll |
-| Reports: reporter and reported device | 24 h | 3 reports hide a phone for a day |
+| Reports: reporter and reported device, reporter's network fingerprint | 24 h | 3 reports hide a phone for a day, at most 2 of them from one network |
+| Limits: a counter per phone and network, under a fingerprint | an hour at most | to stop floods, spam and false reports |
 
 Rows stop being visible the moment they expire. They are physically erased
 by the next request to any server instance (each sweeps at most every 15 s),
 so if nobody is using Tap an expired row waits until the next visit.
 
 There are no accounts, sessions, profiles, chat logs, connections or game
-state on the server. In Postgres, that's three tables (`presence`, `mail`,
-`reports`), and old rows are deleted as requests come in.
+state on the server. In Postgres, that's four tables (`presence`, `mail`,
+`reports`, `rates`), and old rows are deleted as requests come in.
 
 - **Identity.** The phone makes an ECDSA P-256 signing key and an ECDH P-256
   box key, both non-extractable. The device id is the first 22 characters of
@@ -119,7 +120,7 @@ Every `/v1` request is signed as described above, and responses are
 |---|---|---|
 | `POST /v1/radar` | `{ name, geohash, box_key, bind }` | `{ people: [{ device, name, sign_key, box_key, bind, near }], more }`: the nearest 30, closest first; `more` counts the rest; `around` is how many others have Tap open within 2 km (a number only, rounded down to tens above 10) |
 | `DELETE /v1/radar` | | turns your radar off now |
-| `POST /v1/send` | `{ to, payload }` (≤ 96 KB, sealed; room for a 30-second voice clip) | `{}`; 60 a minute |
+| `POST /v1/send` | `{ to, payload }` (≤ 96 KB, sealed; room for a 30-second voice clip) | `{}`; 60 a minute, and see [Limits](#limits) |
 | `POST /v1/inbox` | | `{ mail: [{ from, from_key, payload, at }] }`, each delivered once |
 | `POST /v1/report` | `{ about }` | `{}` |
 | `GET /healthz` | | `{ "status": "ok", "store": "postgres" }` (or `"memory"`) |
@@ -188,6 +189,30 @@ One command runs them all:
 
 CI runs all four on every change to Tap (`.github/workflows/ci-tap.yml`).
 See `e2e/README.md` for the browser suite.
+
+## Limits
+
+Keys are free, so limits per phone alone stop nobody. Tap also limits each
+network: an IPv4 address, or an IPv6 /64. A party or campus shares one address,
+so these are generous (`DefaultLimits` in `backend/internal/relay/limits.go`):
+
+| | One phone | One network |
+|---|---|---|
+| Appearing on the radar, or jumping further than a fast train could go | 30 per 10 min | 1000 per 10 min |
+| Phones on the radar at once | | 250 |
+| Places on a crowded radar (over 30) before others are served | | 10 |
+| Messages | 60 a minute | 3000 a minute |
+| Voice and photos | 3 MB a minute | 60 MB a minute |
+| Reports | 20 an hour | 200 an hour; 2 count against any one phone |
+
+The server keeps a fingerprint of the address (HMAC-SHA-256), never the address.
+The key comes from `DATABASE_URL`, so it isn't in the database. On Vercel the
+address comes from a header Vercel overwrites. Behind another proxy that sets
+`X-Forwarded-For`, start `tapd` with `TAP_TRUST_PROXY=1`. If the address can't be
+read, network limits are skipped rather than treating everyone as one network.
+
+They slow abuse down; they don't end it. Someone with many addresses gets that
+many times more, and moving a fake location in small steps looks like walking.
 
 ## Safety and legal
 

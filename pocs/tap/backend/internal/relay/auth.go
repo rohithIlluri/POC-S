@@ -28,6 +28,7 @@ type caller struct {
 	key    *ecdsa.PublicKey
 	keyB64 string
 	body   []byte
+	net    string // fingerprint of the network it's on, or ""
 }
 
 var b64 = base64.RawURLEncoding
@@ -62,7 +63,7 @@ func (s *Server) signed(h func(http.ResponseWriter, *http.Request, caller)) http
 			s.writeErr(w, fail(403, "blocked", "this phone has been removed from Tap"))
 			return
 		}
-		h(w, r, caller{device: DeviceID(keyB64), key: key, keyB64: keyB64, body: body})
+		h(w, r, caller{device: DeviceID(keyB64), key: key, keyB64: keyB64, body: body, net: s.network(r)})
 	}
 }
 

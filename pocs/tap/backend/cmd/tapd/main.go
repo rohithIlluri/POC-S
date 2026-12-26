@@ -17,7 +17,7 @@ func main() {
 	dbURL := flag.String("db", os.Getenv("DATABASE_URL"), "Postgres URL (empty: in-memory store)")
 	flag.Bool("dev", false, "ignored; kept so older run commands still work")
 	flag.Parse()
-	if err := app.Run(app.Options{Addr: *addr, DBURL: *dbURL}); err != nil {
+	if err := app.Run(app.Options{Addr: *addr, DBURL: *dbURL, TrustProxy: os.Getenv("TAP_TRUST_PROXY") == "1"}); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -198,10 +198,19 @@ func (t *pgTx) count(sql string, args ...any) int {
 }
 
 func (t *pgTx) PutPresence(p Presence) {
-	t.exec(`INSERT INTO presence (device, sign_key, box_key, bind, name, geohash, lat, lon, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-		ON CONFLICT (device) DO UPDATE SET sign_key = $2, box_key = $3, bind = $4, name = $5, geohash = $6, lat = $7, lon = $8, updated_at = $9`,
-		p.Device, p.SignKey, p.BoxKey, p.Bind, p.Name, p.Geohash, p.Lat, p.Lon, p.UpdatedAt)
+	t.exec(`INSERT INTO presence (device, sign_key, box_key, bind, name, geohash, lat, lon, updated_at, net)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		ON CONFLICT (device) DO UPDATE SET sign_key = $2, box_key = $3, bind = $4, name = $5, geohash = $6, lat = $7, lon = $8, updated_at = $9, net = $10`,
+		p.Device, p.SignKey, p.BoxKey, p.Bind, p.Name, p.Geohash, p.Lat, p.Lon, p.UpdatedAt, p.Net)
+}
+
+func (t *pgTx) PresenceOf(device string) (Presence, bool) {
+	p, found := Presence{Device: device}, false
+	t.many(func(rows pgx.Rows) error {
+		found = true
+		return rows.Scan(&p.Geohash, &p.UpdatedAt)
+	}, `SELECT geohash, updated_at FROM presence WHERE device = $1`, device)
+	return p, found
 }
 
 func (t *pgTx) DeletePresence(device string) {
@@ -212,12 +221,12 @@ func (t *pgTx) PresenceNear(minLat, maxLat, minLon, maxLon float64, since time.T
 	var out []Presence
 	t.many(func(rows pgx.Rows) error {
 		var p Presence
-		if err := rows.Scan(&p.Device, &p.SignKey, &p.BoxKey, &p.Bind, &p.Name, &p.Geohash, &p.Lat, &p.Lon, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.Device, &p.SignKey, &p.BoxKey, &p.Bind, &p.Name, &p.Geohash, &p.Lat, &p.Lon, &p.UpdatedAt, &p.Net); err != nil {
 			return err
 		}
 		out = append(out, p)
 		return nil
-	}, `SELECT device, sign_key, box_key, bind, name, geohash, lat, lon, updated_at FROM presence
+	}, `SELECT device, sign_key, box_key, bind, name, geohash, lat, lon, updated_at, net FROM presence
 		WHERE updated_at >= $1 AND lat BETWEEN $2 AND $3 AND lon BETWEEN $4 AND $5 ORDER BY device`,
 		since, minLat, maxLat, minLon, maxLon)
 	return out
@@ -230,6 +239,26 @@ func (p *Postgres) CountNear(minLat, maxLat, minLon, maxLon float64, since time.
 	err := p.pool.QueryRow(ctx, `SELECT count(*) FROM presence WHERE updated_at >= $1 AND lat BETWEEN $2 AND $3 AND lon BETWEEN $4 AND $5`,
 		since, minLat, maxLat, minLon, maxLon).Scan(&n)
 	return n, err
+}
+
+func (p *Postgres) CountNet(net, notDevice string, since time.Time) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	var n int
+	err := p.pool.QueryRow(ctx, `SELECT count(*) FROM presence WHERE net = $1 AND updated_at >= $2 AND device <> $3`, net, since, notDevice).Scan(&n)
+	return n, err
+}
+
+func (p *Postgres) Take(key string, n int, window time.Duration, now time.Time) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	var used int
+	err := p.pool.QueryRow(ctx, `INSERT INTO rates (key, n, ends) VALUES ($1, $2, $3)
+		ON CONFLICT (key) DO UPDATE SET
+			n = CASE WHEN rates.ends <= $4 THEN $2 ELSE rates.n + $2 END,
+			ends = CASE WHEN rates.ends <= $4 THEN $3 ELSE rates.ends END
+		RETURNING n`, key, n, now.Add(window), now).Scan(&used)
+	return used, err
 }
 
 func (t *pgTx) PutMail(m Mail) {
@@ -260,16 +289,18 @@ func (t *pgTx) SentSince(from string, since time.Time) int {
 	return t.count(`SELECT count(*) FROM mail WHERE from_device = $1 AND created_at >= $2`, from, since)
 }
 
-func (t *pgTx) PutReport(reporter, about string, at time.Time) {
-	t.exec(`INSERT INTO reports (reporter, about, at) VALUES ($1, $2, $3)
-		ON CONFLICT (reporter, about) DO UPDATE SET at = $3`, reporter, about, at)
+func (t *pgTx) PutReport(reporter, about, net string, at time.Time) {
+	t.exec(`INSERT INTO reports (reporter, about, at, net) VALUES ($1, $2, $3, $4)
+		ON CONFLICT (reporter, about) DO UPDATE SET at = $3, net = $4`, reporter, about, at, net)
 }
 
-func (t *pgTx) Reporters(about string, since time.Time) int {
-	return t.count(`SELECT count(*) FROM reports WHERE about = $1 AND at >= $2`, about, since)
+func (t *pgTx) Reporters(about string, since time.Time, perNet int) int {
+	return t.count(`SELECT coalesce(sum(CASE WHEN net = '' OR $3 <= 0 THEN n ELSE least(n, $3) END), 0)::int
+		FROM (SELECT net, count(*) AS n FROM reports WHERE about = $1 AND at >= $2 GROUP BY net) AS by_net`, about, since, perNet)
 }
 
-func (t *pgTx) Forget(presenceBefore, mailBefore, reportsBefore time.Time) {
+func (t *pgTx) Forget(presenceBefore, mailBefore, reportsBefore, now time.Time) {
+	t.exec(`DELETE FROM rates WHERE ends <= $1`, now)
 	t.exec(`DELETE FROM presence WHERE updated_at < $1`, presenceBefore)
 	t.exec(`DELETE FROM mail WHERE created_at < $1`, mailBefore)
 	t.exec(`DELETE FROM reports WHERE at < $1`, reportsBefore)

@@ -18,11 +18,16 @@ This file is for whoever runs Tap: what to do when something comes in.
 
 | We have | For how long |
 |---|---|
-| Radar presence: phone ID, public keys, first name, ~38 m map cell | 30 seconds |
+| Radar presence: phone ID, public keys, first name, ~38 m map cell, network fingerprint | 30 seconds |
 | Sealed mail: sender and receiver phone IDs, time; content unreadable | content wiped on delivery, row gone in 10 min |
-| Reports: reporter and reported phone IDs, time | 24 hours |
+| Reports: reporter and reported phone IDs, reporter's network fingerprint, time | 24 hours |
+| Limits: counters per phone and network, under fingerprints | an hour at most |
 | `TAP_BLOCKED`: IDs of phones you removed | until you take them out |
 | Vercel request logs: IP, user agent, path, time | Vercel's retention for the plan |
+
+The network fingerprint is made from an IP address and a secret key. Anyone who
+has `DATABASE_URL` could test whether a given address matches one, so treat that
+setting as sensitive.
 
 We **cannot** read messages, voice clips or photos, cannot tie a phone ID
 to a real person, and cannot restore anyone's data. Say this plainly to
@@ -88,9 +93,7 @@ Office only if Tap starts hosting anything public.
 
 These are from `AUDIT.md`, in order:
 
-1. **Per-IP rate limits** on new phones, presence updates and sends; refuse
-   impossible jumps in location.
-2. **Age assurance** beyond the checkbox before public marketing.
-3. **Real-device testing** of the Report sheet and links on iPhone and Android.
-4. Move to a dedicated contact address (e.g. `safety@` on Tap's own domain)
+1. **Age assurance** beyond the checkbox before public marketing.
+2. **Real-device testing** of the Report sheet and links on iPhone and Android.
+3. Move to a dedicated contact address (e.g. `safety@` on Tap's own domain)
    and update `CONTACT` in `web/app.js` and the four pages.

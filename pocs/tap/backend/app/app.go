@@ -6,6 +6,8 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -25,12 +27,18 @@ import (
 type Options struct {
 	Addr  string
 	DBURL string // empty: in-memory, for one instance
+	// TrustProxy reads callers' addresses from the header the proxy in front
+	// sets. Only true when nothing can reach the server without that proxy.
+	TrustProxy bool
 }
 
 func Run(o Options) error {
 	cfg := relay.DefaultConfig()
 	cfg.Static = web.FS
 	cfg.Blocked = blocked(os.Getenv("TAP_BLOCKED"))
+
+	cfg.TrustProxy = o.TrustProxy
+	cfg.Secret = secret(o.DBURL)
 
 	var st store.Store = store.NewMemory()
 	if o.DBURL != "" {
@@ -72,6 +80,19 @@ func Run(o Options) error {
 	}
 	log.Print("stopped")
 	return nil
+}
+
+// secret keys the fingerprints of IP addresses. Instances sharing a database
+// must agree on it, and it mustn't be in that database, so it comes from the
+// database's URL, password and all.
+func secret(dbURL string) []byte {
+	if dbURL == "" {
+		b := make([]byte, 32)
+		_, _ = rand.Read(b)
+		return b
+	}
+	sum := sha256.Sum256([]byte("tap network fingerprints|" + dbURL))
+	return sum[:]
 }
 
 // blocked reads TAP_BLOCKED: the phone IDs the operator has removed from Tap,

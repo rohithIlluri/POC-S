@@ -24,11 +24,14 @@ psql "$TAP_E2E_PG" -q -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public'
 go build -o "$OUT/tapd" ./backend/cmd/tapd
 
 # Both start at the same moment on purpose: they must take turns migrating.
-"$OUT/tapd" -addr :8090 -db "$TAP_E2E_PG" >"$OUT/srvA.log" 2>&1 & A=$!
-"$OUT/tapd" -addr :8091 -db "$TAP_E2E_PG" >"$OUT/srvB.log" 2>&1 & B=$!
+PORT_A="${TAP_E2E_PORT:-8090}"; PORT_B=$((PORT_A + 1))
+export TAP_E2E_PORT="$PORT_A"
+export TAP_TRUST_PROXY=1 # each browser gets its own address, as real phones do
+"$OUT/tapd" -addr ":$PORT_A" -db "$TAP_E2E_PG" >"$OUT/srvA.log" 2>&1 & A=$!
+"$OUT/tapd" -addr ":$PORT_B" -db "$TAP_E2E_PG" >"$OUT/srvB.log" 2>&1 & B=$!
 trap 'kill $A $B 2>/dev/null || true' EXIT
 
-for port in 8090 8091; do
+for port in "$PORT_A" "$PORT_B"; do
   for _ in $(seq 1 40); do curl -fs "localhost:$port/healthz" >/dev/null && break || sleep 0.25; done
   curl -fs "localhost:$port/healthz" >/dev/null || { echo "server on :$port didn't start" >&2; cat "$OUT"/srv*.log >&2; exit 1; }
 done

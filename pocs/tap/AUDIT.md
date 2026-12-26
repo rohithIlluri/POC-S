@@ -41,24 +41,25 @@ Every claim on the new legal pages was checked against the code.
    shipped as a native app; a third-party age estimate at onboarding (selfie
    estimate, no ID stored); restricting launch to verified communities
    (a campus e-mail domain).
-2. **Location spoofing and trilateration.** The server trusts the geohash the
+2. **Location spoofing (partly fixed).** Jumps no one could travel, and turning up
+   too often, are now limited per phone and per network. Small steps still look
+   like walking, so a patient person can still narrow someone down to a cell.
+   **Background:** the server trusts the geohash the
    phone sends. Someone can claim many positions and narrow down where a target
    is. Tap's rounding to a ~38 m cell and its ~100 m radar limit this
    to "which cell", which is better than the 2 m attacks shown on big dating
-   apps in 2024, but it is still a cell. Mitigations: per-key and per-IP rate limits on
-   presence updates; refuse jumps faster than walking or driving speed; add
-   random jitter to the shown distance.
-3. **Fake identities and floods.** Keys are free, so one person can fill the
-   nearest 30 slots or mass-report someone. Mitigations: per-IP limits on new
-   keys and on requests; reports weighted by key age; a small proof-of-work on
-   key creation.
+   apps in 2024, but it is still a cell. Still possible: random
+   jitter in who counts as nearby.
+3. **Fake identities and floods (mostly fixed).** One network can't fill a crowded
+   radar or hide someone by itself any more: see Limits in the README. Someone
+   with many addresses still can. **Background:** keys are free, so one person can fill the
+   nearest 30 slots or mass-report someone. Still possible: reports
+   weighted by key age; a small proof-of-work on key creation.
 4. **No push.** Requests and messages wait on the server for 10 minutes and
    need both phones to have Tap open. This is the honest cost of "nothing is
    saved". Web Push would need a stored push endpoint per device: a deliberate
    trade-off for you to make, not a default.
-5. **Byte budget.** One phone may send 60 envelopes a minute of up to 96 KB
-   each, so about 6 MB a minute, and keys are free. Needs a limit on bytes and
-   per IP before any serious traffic.
+5. ~~Byte budget.~~ Fixed: limits on large envelopes per phone and per network.
 6. **The game trusts phones.** Scores and roles are computed on each phone. Fine
    for fun; do not attach prizes to it.
 7. **Not tested on real phones.** All tests run in desktop Chromium with fake
@@ -92,8 +93,7 @@ open it at the same time, and give them a reason to open it *now*.
 1. **Event or venue mode with a QR code.** A host prints a QR code; scanning it
    opens Tap with a time-boxed room (a party, a class, a meetup). It fixes
    density by design and is the safest launch path.
-2. **Rate limits and a speed check on location** (risks 2, 3 and 5). Small server
-   change, large safety gain.
+2. ~~Rate limits and a speed check on location~~ (risks 2, 3 and 5). Done.
 3. **Age assurance decision** (risk 1) before any public marketing.
 4. ~~Terms, privacy policy, community rules, a report contact.~~ Done; still needs a lawyer's review.
 5. **Real-device test pass** on iPhone Safari and Android Chrome.

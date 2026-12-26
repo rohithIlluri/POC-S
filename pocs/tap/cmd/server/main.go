@@ -11,7 +11,7 @@ import (
 
 func main() {
 	db := app.EnvOr("DATABASE_URL", app.EnvOr("POSTGRES_URL", ""))
-	if err := app.Run(app.Options{Addr: ":" + app.EnvOr("PORT", "3000"), DBURL: db}); err != nil {
+	if err := app.Run(app.Options{Addr: ":" + app.EnvOr("PORT", "3000"), DBURL: db, TrustProxy: true}); err != nil {
 		log.Fatal(err)
 	}
 }
