@@ -10,10 +10,15 @@
 // location: a geohash-8 cell (about 38 x 19 m). Your coordinates never
 // leave the phone; others only see "here" or "nearby".
 import { newIdentity, signRequest, seal, open, deviceId, verifyText, b64 } from './crypto.js';
-import { thisWeek, meet, SIDES, ROLES, ALLIES_FOR_IMMUNITY } from './game.js';
-import { freshCareer, rankOf, record, todaysDare, dareInfo, streakNow, BADGES, XP } from './career.js';
+import { thisWeek, meet, duel, SIDES, ROLES, ALLIES_FOR_IMMUNITY } from './game.js';
+import { freshCareer, rankOf, record, todaysDare, dareInfo, streakNow, BADGES, RANKS, XP } from './career.js';
 import { geohash } from './geo.js';
-import { VOICE_MAX_SECONDS, VOICE_MAX_BYTES, VOICE_BITS_PER_SECOND, PHOTO_PIXELS, PHOTO_MAX_CHARS, pickMime, formatDuration, checkVoice, isPhoto } from './media.js';
+import { createWorld, place, scoutSize } from './world.js';
+import { startRound } from './arena.js';
+import { replay } from './arena-sim.js';
+import { portrait, HATS, isHat } from './critter.js';
+import { play, shake, soundOn, setSound } from './fx.js';
+import { VOICE_MAX_SECONDS, VOICE_MAX_BYTES, VOICE_BITS_PER_SECOND, PHOTO_PIXELS, PHOTO_MAX_CHARS, pickMime, normalMime, formatDuration, checkVoice, isPhoto } from './media.js';
 
 const RADAR_MS = 4000;
 const INBOX_MS = 2000;
@@ -29,6 +34,9 @@ const ICEBREAKERS = ['Hey 👋', 'What brings you here?', 'Grab a coffee?'];
 const RETRY_FIRST_MS = 12000;
 const RETRY_MAX_MS = 5 * 60 * 1000;
 const OUTBOX_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_INCOMING = 20; // requests waiting for an answer; past this, new ones aren't even acknowledged
+const DECLINES_HEARD = 2; // after this many declines in a day, someone's requests no longer reach you
+const DAY_MS = 24 * 60 * 60 * 1000;
 const PERMANENT = ['hidden', 'blocked', 'bad_recipient', 'bad_payload'];
 
 // ---- this phone's storage ----
@@ -44,7 +52,7 @@ function idb(mode, fn) {
       const tx = db.transaction('kv', mode);
       const r = fn(tx.objectStore('kv'));
       tx.oncomplete = () => { db.close(); resolve(r?.result); };
-      tx.onerror = () => { db.close(); reject(tx.error); };
+      tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); }; // a full phone aborts without an error event
     };
   });
 }
@@ -79,6 +87,10 @@ const S = {
   toast: '',
   moment: null, // a full-screen Outbreak moment after connecting
   hidden: '', // why this phone is off the radar: 'hidden' (reported by several people, for a day) or 'blocked' (removed by the operator)
+  declined: {}, // device -> { n, at }: whose requests we've turned down lately
+  card: '', // the device whose player card is open
+  round: null, // an Arena round being played: { el, stop }
+  result: null, // how the last practice round went
   reports: [], // reports that haven't reached the server yet
   clockOffset: 0,
 };
@@ -94,8 +106,8 @@ function save() {
 // resending.
 function saveNow() {
   clearTimeout(saveTimer);
-  if (S.elsewhere || S.wiping) return Promise.resolve();
-  return store('data', { peers: S.peers, blocks: S.blocks, reports: S.reports, game: S.game, career: S.career }).catch(() => {});
+  if (S.elsewhere || S.wiping) return Promise.resolve(false);
+  return store('data', { peers: S.peers, blocks: S.blocks, declined: S.declined, reports: S.reports, game: S.game, career: S.career }).then(() => true, () => false);
 }
 function changed() { save(); render(); }
 
@@ -208,6 +220,7 @@ function startRadar() {
     S.radar.gh = geohash(pos.coords.latitude, pos.coords.longitude, 8);
     if (first) radarTick();
   }, (err) => {
+    if (S.radar.gh && err.code !== 1) return; // lost the signal for a moment: we still know where we were
     stopRadar(false);
     S.radar.status = err.code === 1 ? 'denied' : 'nolocation';
     render();
@@ -278,7 +291,9 @@ async function inboxTick() {
     }
   } catch { failed = true; /* offline or busy; try again, a little slower each time */ }
   inboxFails = failed ? inboxFails + 1 : 0;
-  if (received) await saveNow(); // keep it before telling them we have it
+  // Keep it before telling them we have it. If this phone can't save (it's
+  // full), say nothing, and they send it again.
+  if (received && !(await saveNow())) acks.clear();
   for (const a of acks.values()) sendQuietly(a, { t: 'ack', ids: a.ids.slice(0, 100) });
   if (await retryTick()) save();
   await sendReports();
@@ -314,7 +329,13 @@ async function receive(m, acks) {
   // Someone we removed (or never connected with) can't put messages on our
   // phone. They aren't acknowledged either, so the sender never sees a false
   // "Delivered" for something we'll never read.
-  if (!talking(p) && ['msg', 'voice', 'photo'].includes(msg.t) && p?.state !== 'asked') return false;
+  if (!talking(p) && ['msg', 'voice', 'photo', 'look', 'duel', 'duelback'].includes(msg.t) && p?.state !== 'asked') return false;
+  if (msg.t === 'hi' && !p) {
+    if (Object.values(S.peers).filter((x) => x.state === 'incoming').length >= MAX_INCOMING) return false;
+    const no = S.declined[m.from];
+    if (no && no.n >= DECLINES_HEARD && now - no.at < DAY_MS) return false; // they aren't told, so they just see nobody answer
+  }
+  if (msg.t === 'accept' && !p) sendQuietly({ device: m.from, boxKey: box }, { t: 'gone' }); // we stopped waiting: tell them, or only they'd think we're connected
   if (typeof msg.id === 'string') {
     // Ack everything, even what we drop or already have, so they stop resending.
     if (!acks.has(m.from)) acks.set(m.from, { device: m.from, boxKey: p?.boxKey || box, ids: [] });
@@ -352,6 +373,7 @@ async function handle(p, m, msg, box, now) {
         p = S.peers[m.from] = newPeer(m.from, cleanName(msg.name), m.from_key, box, 'incoming');
         p.theirConnect = side;
         p.theirRole = roleOf(side, msg.role);
+        play('request');
         notify(`${p.name} wants to connect`, 'Open Tap to accept or decline.', p.device);
         buzz();
       } else {
@@ -364,6 +386,11 @@ async function handle(p, m, msg, box, now) {
       p.theirRole = roleOf(p.theirConnect, msg.role);
       await finishConnect(p);
       break;
+    case 'gone': // our yes came too late
+      if (p?.state !== 'connected' || p.msgs.some((x) => !x.mine && !x.sys)) return false;
+      leave(p);
+      toast(`${p.name} had stopped waiting.`);
+      return true;
     case 'decline':
       if (p?.state !== 'asked') return false;
       delete S.peers[m.from];
@@ -395,6 +422,33 @@ async function handle(p, m, msg, box, now) {
       else if (isPhoto(msg.img)) p.photo = msg.img;
       else return false;
       break;
+    case 'look':
+      if (!talking(p) || !isHat(msg.hat)) return false;
+      p.hat = msg.hat;
+      break;
+    case 'duel': { // they've played their round, and it's our turn
+      if (!talking(p) || typeof msg.duel !== 'string' || msg.duel.length > 40 || p.msgs.some((x) => x.duel && !x.mine && !x.duel.result)) return false;
+      const theirs = replay(msg.seed, msg.run);
+      if (!theirs) return false;
+      const side = SIDES.includes(msg.side) ? msg.side : 'human';
+      p.msgs.push({ mine: false, at: now, id: msg.id, duel: { id: msg.duel, seed: msg.seed, theirs: theirs.score, them: { side, role: roleOf(side, msg.role) } } });
+      if (S.chat !== p.device) p.unread = (p.unread || 0) + 1;
+      notify(p.name, 'Challenged you to a duel', p.device);
+      play('request');
+      buzz();
+      break;
+    }
+    case 'duelback': {
+      const line = p?.msgs.find((x) => x.mine && x.duel?.id === msg.duel && !x.duel.result);
+      const theirs = line && replay(line.duel.seed, msg.run);
+      if (!theirs) return false;
+      const side = SIDES.includes(msg.side) ? msg.side : 'human';
+      Object.assign(line.duel, { theirs: theirs.score, them: { side, role: roleOf(side, msg.role) } });
+      await settleDuel(p, line);
+      notify(p.name, line.duel.text, p.device);
+      buzz();
+      break;
+    }
     case 'leave': // they took their request back
       if (!p || p.state === 'connected') return false;
       delete S.peers[m.from];
@@ -402,6 +456,7 @@ async function handle(p, m, msg, box, now) {
     default:
       return false;
   }
+  if (['hi', 'accept'].includes(msg.t) && isHat(msg.hat)) p.hat = msg.hat;
   p.at = now;
   return true;
 }
@@ -447,8 +502,11 @@ async function connectTo(person) {
   S.peers[p.device] = p;
   changed();
   try {
-    await sendReliably(p, { t: 'hi', name: S.me.name, side: p.myConnect, role: p.myRole });
-    await earn({ type: 'hi' });
+    await sendReliably(p, { t: 'hi', name: S.me.name, side: p.myConnect, role: p.myRole, hat: S.me.hat });
+    if (!(S.game.said ||= []).includes(p.device)) { // asking the same person again earns nothing
+      S.game.said.push(p.device);
+      await earn({ type: 'hi' });
+    }
   } catch (e) {
     delete S.peers[p.device];
     toast(problem(e));
@@ -462,13 +520,15 @@ async function accept(p) {
   p.myConnect = S.game.side;
   p.myRole = S.game.role || null;
   openChat(p);
-  const sent = sendReliably(p, { t: 'accept', name: S.me.name, side: p.myConnect, role: p.myRole });
+  const sent = sendReliably(p, { t: 'accept', name: S.me.name, side: p.myConnect, role: p.myRole, hat: S.me.hat });
   await finishConnect(p);
   try { await sent; } catch (e) { toast(problem(e)); }
   changed();
 }
 
 function decline(p) {
+  const no = S.declined[p.device];
+  S.declined[p.device] = { n: no && Date.now() - no.at < DAY_MS ? no.n + 1 : 1, at: Date.now() };
   delete S.peers[p.device];
   if (S.chat === p.device) S.chat = null;
   changed();
@@ -510,7 +570,7 @@ async function startRecording(p) {
   const mimeType = pickMime((m) => MediaRecorder.isTypeSupported(m));
   let recorder;
   try { recorder = new MediaRecorder(stream, { ...(mimeType ? { mimeType } : {}), audioBitsPerSecond: VOICE_BITS_PER_SECOND }); } catch { stream.getTracks().forEach((t) => t.stop()); toast('Voice messages aren’t available here.'); return; }
-  const rec = { device: p.device, recorder, stream, chunks: [], bytes: 0, start: Date.now(), cancelled: false, mime: recorder.mimeType || mimeType };
+  const rec = { device: p.device, recorder, stream, chunks: [], bytes: 0, start: Date.now(), cancelled: false, mime: normalMime(recorder.mimeType || mimeType) };
   recorder.ondataavailable = (e) => {
     if (!e.data?.size) return;
     rec.chunks.push(e.data);
@@ -548,6 +608,7 @@ async function finishRecording(rec) {
   if (dur < 0.6 || !rec.chunks.length) { toast('Hold on a bit longer to record.'); return; }
   const bytes = new Uint8Array(await new Blob(rec.chunks).arrayBuffer());
   if (bytes.length > VOICE_MAX_BYTES * 1.5) { toast('That one’s too long. Keep it under 30 seconds.'); return; }
+  if (!rec.mime) { toast('This browser records in a format other phones can’t play.'); return; }
   await sendVoice(p, { mime: rec.mime, audio: b64.encode(bytes), dur: Math.round(dur * 10) / 10 });
 }
 
@@ -663,27 +724,129 @@ async function finishConnect(p) {
   p.state = 'connected';
   p.met = Date.now();
   await refreshWeek();
-  const r = meet(S.game, { side: p.myConnect, role: p.myRole || null }, { device: p.device, name: p.name, side: p.theirConnect, role: p.theirRole || null });
-  S.game = r.game;
-  const rec = record(S.career, { type: 'meet', kind: r.kind, exposed: r.exposed, spent: r.spent, myRole: r.myRole });
+  // The same person counts once a week, or two friends could connect and
+  // remove each other all day for XP.
+  const again = (S.game.met || []).includes(p.device);
+  const r = again
+    ? { game: S.game, kind: 'again', text: 'You two already met this week, so Outbreak doesn’t change.' }
+    : meet(S.game, { side: p.myConnect, role: p.myRole || null }, { device: p.device, name: p.name, side: p.theirConnect, role: p.theirRole || null });
+  S.game = { ...r.game, met: [...new Set([...(S.game.met || []), p.device])] };
+  const rec = again ? { career: S.career, gains: [], unlocked: [] } : record(S.career, { type: 'meet', kind: r.kind, exposed: r.exposed, spent: r.spent, myRole: r.myRole });
   S.career = rec.career;
   p.msgs.push(sys(`You’re connected. ${r.text}`));
   if (!S.chat) { S.chat = p.device; S.you = false; }
   shareMyPhoto(p);
-  const moment = {
-    kind: r.kind, text: r.text, name: p.name, side: S.game.side, allies: S.game.allies.length,
-    exposed: r.exposed, spent: r.spent, myRole: r.myRole,
-    gains: rec.gains, unlocked: rec.unlocked.map((b) => b.name), rankUp: rec.rankUp, dareDone: rec.dareDone,
-  };
-  S.moment = moment;
-  setTimeout(() => { if (S.moment === moment) { S.moment = null; render(); } }, 5000);
+  showMoment(p, r, rec, `Connected with ${p.name}`);
   notify(`Connected with ${p.name}`, r.text, p.device);
   buzz();
 }
 
+// ---- the big moment after connecting or duelling ----
+
+function showMoment(p, r, rec, kicker, scores = null) {
+  S.moment = {
+    kicker, scores, device: p.device, hat: p.hat, was: p.myConnect,
+    kind: r.kind, text: r.text, name: p.name, side: S.game.side, allies: S.game.allies.length,
+    exposed: r.exposed, spent: r.spent, myRole: r.myRole,
+    gains: rec.gains, unlocked: rec.unlocked.map((b) => b.name), rankUp: rec.rankUp, dareDone: rec.dareDone,
+  };
+  S.card = '';
+  play(['bitten', 'lost'].includes(r.kind) ? 'bad' : 'good');
+}
+
+// ---- the Arena ----
+
+function playRound(seed, done) {
+  if (S.round) return;
+  S.card = '';
+  S.result = null;
+  const close = () => { S.round?.el.remove(); S.round = null; };
+  S.round = startRound({
+    seed, me: { device: S.me.device, hat: S.me.hat },
+    onQuit: () => { close(); render(); },
+    onEnd: async (r) => { close(); await done(r); changed(); },
+  });
+  root.append(S.round.el);
+}
+const newSeed = () => crypto.getRandomValues(new Uint32Array(1))[0];
+
+function practice() {
+  playRound(newSeed(), async (r) => {
+    await refreshWeek();
+    const best = S.career.arena?.best || 0;
+    const rec = record(S.career, { type: 'round', score: r.score, saved: r.saved });
+    S.career = rec.career;
+    S.result = { ...r, isBest: r.score > best, xp: rec.gains.reduce((n, g) => n + g.xp, 0), dareDone: rec.dareDone, rankUp: rec.rankUp, unlocked: rec.unlocked.map((b) => b.name) };
+  });
+}
+
+// A duel: I play a round and send it with its seed; they play the same one. The
+// taps are sent, not the score, and each phone replays them.
+const openDuel = (p) => { const open = p.msgs.filter((m) => m.duel && !m.duel.result && !m.failed); return open.find((m) => !m.mine) || open[0]; }; // theirs first: that one is waiting for me
+
+function challenge(p) {
+  if (!talking(p)) return;
+  const open = openDuel(p);
+  if (open && !open.mine) { answerDuel(p, open); return; }
+  if (open) { toast(`${p.name} hasn’t played your last duel yet.`); return; }
+  playRound(newSeed(), async (r) => {
+    await refreshWeek();
+    if (S.peers[p.device] !== p) return;
+    const id = newId();
+    const line = { mine: true, at: Date.now(), duel: { id, seed: r.seed, mine: r.score, me: { side: S.game.side, role: S.game.role || null } } };
+    const msg = { t: 'duel', duel: id, seed: r.seed, run: r.run, ...line.duel.me };
+    await postLine(p, line, msg);
+    openChat(p);
+  });
+}
+
+function answerDuel(p, line) {
+  playRound(line.duel.seed, async (r) => {
+    await refreshWeek();
+    if (S.peers[p.device] !== p || line.duel.result) return;
+    Object.assign(line.duel, { mine: r.score, me: { side: S.game.side, role: S.game.role || null } });
+    openChat(p);
+    await settleDuel(p, line);
+    await sendReliably(p, { t: 'duelback', duel: line.duel.id, run: r.run, ...line.duel.me }).catch((e) => toast(problem(e)));
+  });
+}
+
+async function postLine(p, line, msg) {
+  p.msgs.push(line);
+  p.at = Date.now();
+  try {
+    const sending = sendReliably(p, msg);
+    line.id = msg.id;
+    await sending;
+  } catch (e) {
+    line.failed = true;
+    toast(problem(e));
+  }
+}
+
+async function settleDuel(p, line) {
+  await refreshWeek();
+  const d = line.duel;
+  const won = d.mine === d.theirs ? null : d.mine > d.theirs;
+  const r = duel(S.game, d.me, { device: p.device, name: p.name, ...d.them }, won);
+  S.game = r.game;
+  const rec = record(S.career, { type: 'duel', won, kind: r.kind, exposed: r.exposed, spent: r.spent, myRole: r.myRole });
+  S.career = rec.career;
+  d.result = won === null ? 'draw' : won ? 'won' : 'lost';
+  d.text = r.text;
+  showMoment(p, r, rec, `Duel with ${p.name}`, [d.mine, d.theirs]);
+}
+
+function wearHat(id) {
+  S.me.hat = id;
+  store('me', S.me).catch(() => {});
+  for (const p of Object.values(S.peers)) if (p.state === 'connected') sendReliably(p, { t: 'look', hat: id }).catch(() => {});
+  render();
+}
+
 function leave(p) {
   forgetAudio(p);
-  if (p.state !== 'connected') sendQuietly(p, { t: 'leave' });
+  if (S.peers[p.device] && p.state !== 'connected') sendQuietly(p, { t: 'leave' });
   delete S.peers[p.device];
   if (S.chat === p.device) S.chat = null;
   changed();
@@ -710,6 +873,7 @@ function doReport(p) {
   if (!S.reports.includes(p.device)) S.reports.push(p.device);
   if (!S.blocks.includes(p.device)) S.blocks.push(p.device);
   S.radar.people = S.radar.people.filter((x) => x.device !== p.device);
+  S.card = '';
   leave(p);
   toast(`Reported and blocked ${p.name}.`);
   sendReports();
@@ -763,15 +927,10 @@ function notify(title, body, tag) {
 
 // ---- little things ----
 
+// Invisible characters go too: they can make a name blank, or read backwards to
+// pass for somebody else's.
 function cleanName(s) {
-  return String(s || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, MAX_NAME) || 'Someone';
-}
-const initial = (name) => ([...name.trim()][0] || '?').toUpperCase();
-
-function hash32(s) {
-  let x = 2166136261;
-  for (let i = 0; i < s.length; i++) x = Math.imul(x ^ s.charCodeAt(i), 16777619);
-  return x >>> 0;
+  return String(s || '').replace(/[\u0000-\u001f\u007f-\u009f\u200b\u200c\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, '').trim().slice(0, MAX_NAME) || 'Someone';
 }
 
 function when(at) {
@@ -793,7 +952,7 @@ function toast(text) {
 }
 
 function buzz() {
-  navigator.vibrate?.(60);
+  shake(60);
   root.classList.remove('buzz');
   void root.offsetWidth;
   root.classList.add('buzz');
@@ -825,6 +984,8 @@ const ICONS = {
   mic: 'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3',
   vplay: 'M8 5l11 7-11 7z',
   pause: 'M8 5v14M16 5v14',
+  arena: 'M12 3v4M12 17v4M3 12h4M17 12h4M12 5.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13M12 11.2a.8.8 0 1 0 0 1.6a.8.8 0 1 0 0-1.6',
+  duel: 'M5 4l10.5 10.5M4 5V4h1M19 4L8.500 14.500M20 5V4h-1M14 17l3-3M10 17l-3-3M16 16l3.500 3.500M8 16l-3.500 3.500',
   close: 'M6 6l12 12M18 6L6 18',
 };
 function icon(name) {
@@ -837,19 +998,29 @@ function icon(name) {
   return svg;
 }
 
-// A person is a letter in a circle. Once you're connected, the ring shows the
-// side they were on when you met.
-const avatar = (name, side = '', cls = '', photo = '') => h('div', { class: `avatar ${cls}${photo ? ' has-photo' : ''}`, 'data-side': side || null, 'aria-hidden': 'true' }, photo ? h('img', { src: photo, alt: '' }) : initial(name));
+// A person is a scout made from their phone's random ID (see critter.js), or
+// their photo once you're connected. The ring is the side they were on when
+// you met.
+const avatar = (p, side = '', cls = '', size = 46) => h('div', { class: `avatar ${cls}${p.photo ? ' has-photo' : ''}`, 'data-side': side || null, 'aria-hidden': 'true' },
+  p.photo ? h('img', { src: p.photo, alt: '' }) : portrait(p.device, size, { hat: p.hat }));
 const sideName = (side) => ({ human: 'Human', zombie: 'Zombie', immune: 'Immune' }[side] || 'Human');
 
 // ---- screens ----
 
 const root = document.getElementById('app');
-const seenBlips = new Set();
+const world = createWorld();
+const COLORS = { human: '#ff8a5c', zombie: '#b5f23d', immune: '#4cc9f0' };
 const shownMsgs = {}; // device -> how many messages were already on screen, so only new ones animate
 let lastView = '';
 
+// Typing Japanese, Chinese or Korean builds each word up in the field. Redrawing
+// it halfway would throw the word away, so the redraw waits.
+let composing = false;
+root.addEventListener('compositionstart', () => { composing = true; });
+root.addEventListener('compositionend', () => { composing = false; setTimeout(render, 0); });
+
 function render() {
+  if (S.round || composing) return; // drawn when that's over
   // Keep what you're typing, and where, across redraws.
   const active = document.activeElement;
   const keep = active?.id && root.contains(active) ? { id: active.id, value: active.value, start: active.selectionStart } : null;
@@ -860,6 +1031,7 @@ function render() {
   const chat = S.me && S.chat && S.peers[S.chat];
   const view = !S.me ? 'start' : chat ? `chat:${S.chat}` : S.you ? 'you' : `tab:${S.tab}`;
   const entering = view !== lastView && (view.startsWith('chat') || view === 'you');
+  const scrolled = view === lastView ? root.querySelector('main.screen')?.scrollTop || 0 : 0; // stay where they'd scrolled to
   lastView = view;
 
   let screen;
@@ -871,6 +1043,9 @@ function render() {
   else screen = tabbed();
   root.replaceChildren(...screen.filter(Boolean));
   root.classList.toggle('enter', entering);
+  if (scrolled) { const main = root.querySelector('main.screen'); if (main) main.scrollTop = scrolled; }
+  if (S.card && !S.ask) { const sheet = playerCard(); if (sheet) root.append(sheet); }
+  if (S.result) root.append(resultCard());
   if (S.moment) root.append(momentCard());
   if (S.ask) root.append(askSheet());
   if (S.toast) root.append(h('div', { class: 'toast', role: 'status' }, S.toast));
@@ -899,6 +1074,9 @@ const TERMS = '2026-12-26.2';
 const agreed = () => S.me?.terms === TERMS;
 const page = (href, text) => h('a', { href, target: '_blank', rel: 'noopener' }, text);
 
+// A few scouts to say hello. They're nobody: made from fixed words.
+const parade = () => h('div', { class: 'parade', 'aria-hidden': 'true' }, ['maple', 'orbit', 'pickle', 'fjord', 'comet'].map((w, i) => h('span', { style: `animation-delay:-${i * 0.37}s` }, portrait(w, 62, { full: true, hat: HATS[(i * 2) % 5].id }))));
+
 function onboarding() {
   const go = h('button', { class: 'go', type: 'submit', disabled: !(draft.name.trim() && draft.adult) }, 'Start');
   const update = () => { go.disabled = !(draft.name.trim() && draft.adult); };
@@ -910,7 +1088,15 @@ function onboarding() {
       go.textContent = 'Starting…';
       const id = await newIdentity();
       const me = { ...id, name: cleanName(draft.name), terms: TERMS };
-      await store('me', me);
+      try {
+        await store('me', me);
+      } catch { // private browsing in some browsers, or a full phone
+        go.disabled = false;
+        go.textContent = 'Start';
+        toast('This browser won’t let Tap save anything. Try outside private mode.');
+        return;
+      }
+      keepForGood();
       S.me = me;
       S.game = await thisWeek(null, S.me.device);
       S.career = await todaysDare(freshCareer(), S.game.side, S.me.device);
@@ -919,7 +1105,7 @@ function onboarding() {
       render();
     },
   },
-  h('div', { class: 'radar mini' }, sweep(), h('div', { class: 'radar-dot' })),
+  parade(),
   h('h1', { class: 'wordmark' }, 'Tap'),
   h('p', { class: 'lede' }, 'See who’s around you right now.', h('br'), 'Send a connect request. If they accept, you chat.'),
   h('input', { class: 'text', id: 'name', value: draft.name, placeholder: 'Your first name', maxlength: MAX_NAME, autocomplete: 'given-name', 'aria-label': 'Your first name', oninput: (e) => { draft.name = e.target.value; update(); } }),
@@ -929,6 +1115,10 @@ function onboarding() {
   return [h('div', { class: 'screen' }, form)];
 }
 
+// Everything lives in this browser, and some browsers clear a site's storage
+// when space runs low or it hasn't been opened for a while. Ask them not to.
+function keepForGood() { navigator.storage?.persist?.().catch(() => {}); }
+
 // For people who joined before these Terms or this Privacy policy.
 function agreeScreen() {
   const go = h('button', {
@@ -936,46 +1126,51 @@ function agreeScreen() {
       go.disabled = true;
       S.me.terms = TERMS;
       await store('me', S.me);
+      keepForGood();
       await start();
     },
   }, 'Agree and continue');
   return [h('div', { class: 'screen' }, h('div', { class: 'start' },
-    h('div', { class: 'radar mini idle' }),
+    parade(),
     h('h2', { class: 'title' }, 'Before you go on'),
     S.me.terms
-      ? h('p', { class: 'lede' }, 'Our ', page('privacy.html', 'Privacy policy'), ' changed. To stop floods of fake phones, our server now keeps a scrambled fingerprint of your network, never your IP address, for a day at most.')
+      ? h('p', { class: 'lede' }, 'Our ', page('privacy.html', 'Privacy policy'), ' changed. To stop floods of fake phones, our server now keeps a scrambled fingerprint of your network, never your IP address, for a day at most. The ', page('terms.html', 'Terms'), ' now say which state’s law applies: Missouri.')
       : h('p', { class: 'lede' }, 'Tap now has ', page('terms.html', 'Terms'), ' and ', page('rules.html', 'Community rules'), '. Please read them. To keep using Tap you need to be 18 or older and agree to them.'),
     go,
     h('p', { class: 'fine' }, page('terms.html', 'Terms'), ' · ', page('rules.html', 'Community rules'), ' · ', page('privacy.html', 'Privacy policy'), ' · ', page('safety.html', 'Safety')),
     h('button', { class: 'link', onclick: deleteEverything }, 'No thanks, delete everything')))];
 }
 
+function hud() {
+  const c = S.career || freshCareer(), rank = rankOf(c.xp), streak = streakNow(c);
+  return h('header', { class: 'status' },
+    h('button', { class: 'me', 'aria-label': 'You', onclick: () => { S.you = true; render(); } }, avatar(S.me, S.game?.side, '', 44)),
+    h('button', { class: 'xp', 'aria-label': `${rank.name}, ${c.xp} XP. Open Outbreak.`, onclick: () => { S.tab = 'play'; render(); } },
+      h('span', { class: 'xp-name' }, rank.name), h('span', { class: 'xp-num' }, rank.next ? `${c.xp} / ${c.xp + rank.toNext}` : c.xp),
+      h('span', { class: 'bar' }, h('i', { style: `width:${rank.pct}%` }))),
+    streak ? h('span', { class: 'flame', title: 'Days in a row you finished the daily dare', 'aria-label': `${streak} day streak` }, streak) : null,
+    h('button', { class: 'side-chip', onclick: () => { S.tab = 'play'; render(); }, 'aria-label': `You're ${sideName(S.game?.side)}. Open Outbreak.` },
+      h('span', { class: 'dot' }), sideName(S.game?.side)));
+}
+
 function tabbed() {
-  const screens = { radar: radarScreen, chats: chatsScreen, play: playScreen };
-  const tabs = [['radar', 'Radar'], ['chats', 'Chats'], ['play', 'Outbreak']];
-  const attention = Object.values(S.peers).some((p) => p.unread || p.state === 'incoming');
+  const screens = { radar: radarScreen, arena: arenaScreen, chats: chatsScreen, play: playScreen };
+  const tabs = [['radar', 'Radar'], ['arena', 'Arena'], ['chats', 'Chats'], ['play', 'Outbreak']];
+  const peers = Object.values(S.peers);
+  const alert = { chats: peers.some((p) => p.unread || p.state === 'incoming'), arena: peers.some((p) => talking(p) && openDuel(p) && !openDuel(p).mine) };
   return [
-    h('header', { class: 'status' },
-      h('span', { class: 'brand' }, 'Tap'),
-      h('span', { class: 'status-right' },
-        h('button', { class: 'side-chip', onclick: () => { S.tab = 'play'; render(); }, 'aria-label': `You're ${sideName(S.game?.side)}. Open Outbreak.` },
-          h('span', { class: 'dot' }), sideName(S.game?.side)),
-        h('button', { class: 'me', 'aria-label': 'You', onclick: () => { S.you = true; render(); } }, initial(S.me.name)))),
-    h('main', { class: 'screen' }, screens[S.tab]()),
+    hud(),
+    h('main', { class: `screen at-${S.tab}` }, screens[S.tab]()),
     h('nav', { class: 'tabs', role: 'tablist' },
       tabs.map(([key, label]) => h('button', {
-        role: 'tab', 'aria-selected': String(S.tab === key), onclick: () => { S.tab = key; render(); },
-      }, h('span', { class: key === 'chats' && attention ? 'badge' : '' }, icon(key)), label))),
+        role: 'tab', 'aria-selected': String(S.tab === key), onclick: () => { S.tab = key; S.card = ''; render(); },
+      }, h('span', { class: alert[key] ? 'badge' : '' }, icon(key)), label))),
   ];
 }
 
-// The sweep keeps turning across redraws: every redraw starts it where a
-// sweep that never stopped would be.
-const sweep = () => h('div', { class: 'sweep', style: `animation-delay:-${(performance.now() % 4000) / 1000}s` });
-
 // Tapping someone's request opens it, where they can also be reported.
 function requestRow(p) {
-  return h('div', { class: 'row incoming' }, avatar(p.name),
+  return h('div', { class: 'row incoming' }, avatar(p),
     h('button', { class: 'body row-open', 'aria-label': `See ${p.name}’s request`, onclick: () => openChat(p) },
       h('span', { class: 'name' }, p.name), h('span', { class: 'meta' }, 'Tap to see more')),
     h('span', { class: 'row-buttons' },
@@ -984,7 +1179,7 @@ function requestRow(p) {
 }
 
 function personRow(person, meta, cls, ...actions) {
-  return h('div', { class: `row ${cls || ''}` }, avatar(person.name, '', '', S.peers[person.device]?.state === 'connected' ? S.peers[person.device].photo : ''),
+  return h('div', { class: `row ${cls || ''}` }, avatar(S.peers[person.device]?.state === 'connected' ? S.peers[person.device] : person),
     h('div', { class: 'body' }, h('div', { class: 'name' }, person.name), h('div', { class: 'meta' }, meta)),
     h('span', { class: 'row-buttons' }, ...actions));
 }
@@ -997,14 +1192,60 @@ function actionFor(person) {
   return { label: 'Connect', go: () => connectTo(person) };
 }
 
+// scene is the clearing with everyone in it. The picture is one canvas kept
+// across redraws, so nobody jumps; each person also has a real button on top of
+// them, so they can be tapped, tabbed to and read out.
+function scene(people, cls) {
+  const spots = world.update({
+    cell: S.radar.gh.slice(0, 6), color: COLORS[S.game?.side || 'human'],
+    me: { device: S.me.device, side: S.game?.side, hat: S.me.hat },
+    people: people.map((person) => {
+      const p = S.peers[person.device];
+      return { device: person.device, name: person.name, near: person.near, mood: p?.state || 'near', hat: p?.hat };
+    }),
+  });
+  const size = scoutSize(people.length);
+  return h('div', { class: `world ${cls}` }, world.el, people.map((person) => {
+    const a = actionFor(person), at = place(spots.get(person.device));
+    return h('button', {
+      class: `blip${a.hot ? ' hot' : ''}`, 'aria-label': `${person.name}: ${a.label}`,
+      style: `left:${at.left * 100}%;top:${at.top * 100}%;width:${Math.max(44, size)}px;height:${size + 14}px`,
+      onclick: () => { S.card = person.device; render(); },
+    });
+  }));
+}
+
+// playerCard opens when you tap someone on the radar: who they are, and
+// everything you can do about them, reporting included.
+function playerCard() {
+  const person = onRadar(S.card), p = S.peers[S.card];
+  if (!person && !p) { S.card = ''; return null; } // they've gone
+  const who = p?.state === 'connected' ? p : { device: S.card, name: p?.name || person.name, hat: p?.hat };
+  const close = () => { S.card = ''; render(); };
+  const then = (go) => () => { S.card = ''; go(); };
+  const where = person ? (person.near === 'here' ? 'Right here' : 'Nearby') : 'Out of range';
+  const actions = !p ? [h('button', { class: 'go', onclick: then(() => connectTo(person)) }, 'Connect'), h('p', { class: 'fine' }, 'They’ll see your first name and can say yes or no.')]
+    : p.state === 'incoming' ? [h('button', { class: 'go', onclick: then(() => accept(p)) }, 'Accept'), h('button', { class: 'go ghost', onclick: then(() => decline(p)) }, 'Decline')]
+      : p.state === 'asked' ? [h('p', { class: 'sub' }, 'Waiting for them to accept.'), h('button', { class: 'go ghost', onclick: then(() => leave(p)) }, 'Take it back')]
+        : [h('button', { class: 'go', onclick: then(() => openChat(p)) }, 'Open chat'), h('button', { class: 'go ghost', onclick: then(() => challenge(p)) }, 'Duel')];
+  return h('div', { class: 'sheet-back', onclick: (e) => { if (e.target === e.currentTarget) close(); } },
+    h('div', { class: 'sheet player', role: 'dialog', 'aria-label': who.name },
+      h('div', { class: 'player-top' }, avatar(who, p?.state === 'connected' ? p.theirConnect : '', 'big', 112),
+        h('div', {}, h('p', { class: 'player-name' }, who.name), h('p', { class: 'sub' }, where)),
+        h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: close }, icon('close'))),
+      actions,
+      h('button', { class: 'link danger', onclick: () => report(p || { ...newPeer(person.device, person.name, person.sign_key, person.box_key, 'near') }) }, 'Report and block')));
+}
+
 function radarScreen() {
   const r = S.radar;
   if (S.hidden) {
-    return [h('div', { class: 'hero-block' }, h('div', { class: 'radar idle' }),
+    return [scene([], 'off'), h('div', { class: 'hero-block' },
       h('h2', { class: 'title' }, 'Off the radar'),
       h('p', { class: 'sub' }, S.hidden === 'blocked'
         ? ['This phone was removed from Tap for breaking the ', page('rules.html', 'Community rules'), '. If you think that’s a mistake, email ', h('a', { href: `mailto:${CONTACT}?subject=Tap&body=${encodeURIComponent(`My phone ID: ${S.me.device}`)}` }, CONTACT), '.']
-        : 'Several people reported this phone, so it’s hidden, and can’t send messages, for a day.'))];
+        : 'Several people reported this phone, so it’s hidden, and can’t send messages, for a day.'),
+      S.hidden === 'hidden' ? h('button', { class: 'pill', onclick: () => { S.hidden = ''; startRadar(); } }, 'Try again') : null)];
   }
   if (!r.on) {
     const why = {
@@ -1012,8 +1253,7 @@ function radarScreen() {
       nolocation: 'Couldn’t find where you are. Try again outside or near a window.',
       unsupported: 'This browser can’t share location.',
     }[r.status];
-    return [h('div', { class: 'hero-block' },
-      h('div', { class: 'radar idle' }, h('div', { class: 'radar-dot' })),
+    return [scene([], 'off'), h('div', { class: 'hero-block' },
       h('h2', { class: 'title' }, 'Who’s here?'),
       h('p', { class: 'sub' }, 'See people within about 100 m who have Tap open. They see your first name. Nothing else.'),
       why ? h('p', { class: 'sub warn' }, why) : null,
@@ -1023,18 +1263,6 @@ function radarScreen() {
   }
 
   const count = r.people.length;
-  const blips = r.people.map((person) => {
-    const a = actionFor(person);
-    const angle = (hash32(person.device) % 360) * (Math.PI / 180);
-    const dist = (person.near === 'here' ? 0.24 : 0.52) + ((hash32(person.device + 'r') % 100) / 100) * 0.1;
-    const fresh = !seenBlips.has(person.device);
-    seenBlips.add(person.device);
-    return h('button', {
-      class: `blip${a.hot ? ' hot' : ''}${a.wait ? ' wait' : ''}${fresh ? ' fresh' : ''}`,
-      style: `left:${50 + Math.cos(angle) * dist * 100}%;top:${50 + Math.sin(angle) * dist * 100}%`,
-      'aria-label': `${person.name}: ${a.label}`, onclick: a.go || null,
-    }, initial(person.name));
-  });
   const headline = r.status === 'locating' ? 'Finding you…'
     : r.status === 'trouble' ? 'Reconnecting…'
       : r.status === 'slow' ? 'Taking a short break'
@@ -1042,14 +1270,14 @@ function radarScreen() {
       : count ? `${count} ${count === 1 ? 'person' : 'people'} nearby` : 'Nobody nearby yet';
   const listed = r.people.filter((person) => S.peers[person.device]?.state !== 'incoming');
   return [
-    h('div', { class: 'radar live' }, h('div', { class: 'ring' }), sweep(), h('div', { class: 'radar-dot' }), blips),
+    scene(r.people, 'live'),
     h('p', { class: 'radar-count' }, headline),
     h('p', { class: 'radar-hint' }, r.status === 'slow' ? 'The radar was turned on, or jumped to a new place, too many times. Leave it open: it carries on by itself in a few minutes.'
       : r.status === 'full' ? 'Too many phones on this Wi-Fi have the radar open. Switch to mobile data to join in.'
-      : count ? 'Tap someone to connect.' : r.status !== 'on' ? ''
+      : count ? 'Tap someone to meet them.' : r.status !== 'on' ? ''
       : r.around ? `${r.around}${r.around >= 10 ? '+' : ''} ${r.around === 1 ? 'person has' : 'people have'} Tap open within 2 km. Leave this open: people appear as they come near.`
         : 'You’re the first one around here. Tap works when people near you have it open.'),
-    !count && r.status === 'on' ? h('div', { class: 'center' }, h('button', { class: 'pill hot', onclick: invite }, 'Invite people nearby')) : null,
+    !count && r.status === 'on' ? h('div', { class: 'center two' }, h('button', { class: 'pill hot', onclick: invite }, 'Invite people nearby'), h('button', { class: 'pill', onclick: () => { S.tab = 'arena'; render(); } }, 'Play while you wait')) : null,
     safetyTip(),
     r.more ? h('p', { class: 'radar-more' }, `+${r.more} more nearby. Showing the closest ${count}.`) : null,
     incomingSection(),
@@ -1109,6 +1337,7 @@ function openChat(p) {
 function lastLine(p) {
   const m = p.msgs[p.msgs.length - 1];
   if (!m) return p.state === 'asked' ? 'Waiting for them to accept' : '';
+  if (m.duel) return m.duel.result ? m.duel.text : m.mine ? 'You sent a duel' : 'Challenged you to a duel';
   return m.sys ? m.text : (m.mine ? 'You: ' : '') + (m.voice ? 'Voice message' : m.text);
 }
 
@@ -1117,7 +1346,7 @@ function chatsScreen() {
   const now = all.filter((p) => p.state === 'asked');
   const people = all.filter((p) => p.state === 'connected');
   const row = (p) => h('button', { class: `row tap-row ${p.unread ? 'unread' : ''}`, onclick: () => openChat(p) },
-    avatar(p.name, p.state === 'connected' ? p.theirConnect : '', '', p.photo),
+    avatar(p, p.state === 'connected' ? p.theirConnect : ''),
     h('div', { class: 'body' },
       h('div', { class: 'name-line' }, h('span', { class: 'name' }, p.name), h('span', { class: 'when' }, when(p.at))),
       h('div', { class: 'meta' }, lastLine(p))),
@@ -1150,8 +1379,9 @@ function chatScreen(p) {
   }[p.state];
   const head = h('header', { class: 'chat-head' },
     h('button', { class: 'icon-btn back', 'aria-label': 'Back', onclick: () => { S.chat = null; render(); } }, icon('back')),
-    avatar(p.name, p.state === 'connected' ? p.theirConnect : '', '', p.photo),
+    avatar(p, p.state === 'connected' ? p.theirConnect : ''),
     h('div', { class: 'body' }, h('div', { class: 'name' }, p.name), h('div', { class: 'meta' }, status)),
+    talking(p) ? h('button', { class: 'icon-btn duel-btn', 'aria-label': `Duel ${p.name}`, onclick: () => challenge(p) }, icon('duel')) : null,
     h('details', { class: 'menu', open: S.menu, ontoggle: (e) => { S.menu = e.target.open; } }, h('summary', { 'aria-label': 'More', class: 'icon-btn' }, icon('more')),
       h('div', { class: 'menu-items' },
         h('button', { onclick: () => { S.menu = false; if (p.state === 'incoming') decline(p); else leave(p); } }, { connected: 'Remove from People', incoming: 'Decline request' }[p.state] || 'Cancel request'),
@@ -1166,13 +1396,14 @@ function chatScreen(p) {
     prevAt = m.at;
     const fresh = i >= before ? ' fresh' : '';
     lines.push(m.sys ? h('p', { class: `sys${fresh}` }, m.text)
+      : m.duel ? duelBubble(p, m, fresh)
       : m.voice ? voiceBubble(m, fresh)
         : h('p', { class: `bubble${m.mine ? ' mine' : ''}${fresh}` }, m.text));
   });
   const last = [...p.msgs].reverse().find((m) => m.mine);
   if (last?.id || last?.failed) {
     const queued = (p.out || []).find((o) => o.id === last.id);
-    const label = last.ok ? 'Delivered' : last.failed ? 'Not sent' : queued?.sent ? 'Sent' : queued ? 'Sending…' : '';
+    const label = last.ok ? 'Delivered' : last.failed ? 'Not sent' : queued?.sent ? 'Sent' : queued ? 'Sending…' : last.id ? 'Not delivered' : ''; // a day of trying is enough
     if (label) {
       let i = lines.length - 1;
       while (i >= 0 && !lines[i].classList.contains('mine')) i--;
@@ -1182,8 +1413,8 @@ function chatScreen(p) {
   const bubbles = h('div', { class: 'bubbles', 'aria-live': 'polite' }, lines);
 
   let bar = null;
-  if (p.state === 'connected' && !p.msgs.some((m) => m.mine)) {
-    bar = h('div', { class: 'chips' }, ICEBREAKERS.map((t) => h('button', { class: 'chip', onclick: () => say(p, t) }, t)));
+  if (p.state === 'connected' && !p.msgs.some((m) => m.mine)) { // nobody knows what to say first
+    bar = h('div', { class: 'chips' }, ICEBREAKERS.map((t) => h('button', { class: 'chip', onclick: () => say(p, t) }, t)), h('button', { class: 'chip', onclick: () => challenge(p) }, 'Duel?'));
   } else if (p.state === 'incoming') {
     bar = h('div', { class: 'connect-bar' }, h('span', {}, `${p.name} wants to connect.`),
       h('button', { class: 'pill', onclick: () => decline(p) }, 'Decline'),
@@ -1216,6 +1447,16 @@ function chatScreen(p) {
   return [head, bubbles, bar, composer];
 }
 
+function duelBubble(p, m, fresh) {
+  const d = m.duel;
+  const verdict = { won: 'You won', lost: `${p.name} won`, draw: 'A draw' }[d.result];
+  return h('div', { class: `bubble duel-card${m.mine ? ' mine' : ''}${fresh}`, 'data-result': d.result || null },
+    h('p', { class: 'duel-title' }, verdict || (m.mine ? 'Duel sent' : 'Duel!')),
+    d.result ? h('p', { class: 'duel-score' }, `${d.mine} to ${d.theirs}`) : h('p', { class: 'duel-line' }, m.mine ? `You scored ${d.mine}. Waiting for ${p.name}.` : `${p.name} scored ${d.theirs}. Beat it.`),
+    d.result ? h('p', { class: 'duel-line' }, d.text) : null,
+    !d.result && !m.mine ? h('button', { class: 'pill hot', onclick: () => answerDuel(p, m) }, 'Play the same round') : null);
+}
+
 function voiceBubble(m, fresh) {
   const playing = S.playing === m.id;
   return h('div', { class: `bubble voice${m.mine ? ' mine' : ''}${fresh}` },
@@ -1223,6 +1464,60 @@ function voiceBubble(m, fresh) {
     h('div', { class: 'vbar', 'aria-hidden': 'true' }, h('i', {})),
     h('span', { class: 'vdur' }, formatDuration(m.voice.dur)));
 }
+
+function arenaScreen() {
+  const a = S.career?.arena || freshCareer().arena;
+  const friends = Object.values(S.peers).filter(talking).sort((x, y) => y.at - x.at);
+  const waiting = friends.filter((p) => openDuel(p) && !openDuel(p).mine);
+  const row = (p) => {
+    const open = openDuel(p);
+    const mine = open && !open.mine;
+    return h('div', { class: `row${mine ? ' challenged' : ''}` }, avatar(p, p.theirConnect),
+      h('div', { class: 'body' }, h('div', { class: 'name' }, p.name), h('div', { class: 'meta' }, mine ? `Scored ${open.duel.theirs}. Your turn.` : open ? 'Their turn' : duelRecord(p))),
+      h('button', { class: `pill${mine ? ' hot' : ''}${open && !mine ? ' waiting' : ''}`, disabled: !!open && !mine, 'aria-label': `Duel ${p.name}`, onclick: () => challenge(p) }, mine ? 'Play' : open ? 'Waiting…' : 'Duel'));
+  };
+  return [
+    h('section', { class: 'poster' },
+      h('div', { class: 'poster-cast', 'aria-hidden': 'true' },
+        portrait('horde1', 74, { full: true, side: 'zombie' }), portrait(S.me.device, 104, { full: true, hat: S.me.hat }), portrait('horde2', 74, { full: true, side: 'zombie' })),
+      h('h2', { class: 'poster-title' }, 'Hold the light'),
+      h('p', { class: 'sub' }, '45 seconds. Three lives. Don’t let them reach you.'),
+      h('button', { class: 'go', onclick: practice }, 'Play'),
+      h('p', { class: 'poster-best' }, a.best ? `Your best: ${a.best}` : 'No score yet')),
+    h('ul', { class: 'howto' },
+      h('li', {}, portrait('howto', 46, { full: true, side: 'zombie' }), h('span', {}, h('b', {}, 'Tap zombies'), ' before they reach you')),
+      h('li', {}, portrait('person2', 46, { full: true }), h('span', {}, h('b', {}, 'Let people in.'), ' Shooting one costs you')),
+      h('li', {}, h('i', { class: 'flare', 'aria-hidden': 'true' }), h('span', {}, h('b', {}, 'Tap a flare'), ' to clear the ground around you'))),
+    h('div', { class: 'section' }, 'Duels', waiting.length ? h('span', { class: 'hot-text' }, `${waiting.length} waiting for you`) : null),
+    friends.length ? h('div', { class: 'list flat' }, [...waiting, ...friends.filter((p) => !waiting.includes(p))].map(row))
+      : h('p', { class: 'sub' }, 'Connect with someone on the radar to duel them.'),
+    h('p', { class: 'fine left' }, 'In a duel you both play the same round. The winner’s side counts in Outbreak: a zombie who wins bites, and someone immune who wins cures.'),
+  ];
+}
+
+function duelRecord(p) {
+  const done = p.msgs.filter((m) => m.duel?.result);
+  if (!done.length) return 'No duels yet';
+  const n = (what) => done.filter((m) => m.duel.result === what).length;
+  return `Won ${n('won')} · lost ${n('lost')}`;
+}
+
+function resultCard() {
+  const x = S.result;
+  const extras = [x.dareDone ? 'Daily dare done' : null, x.rankUp ? rankLine(x.rankUp) : null, ...x.unlocked.map((n) => `Badge: ${n}`)].filter(Boolean);
+  const close = () => { S.result = null; render(); };
+  return h('div', { class: 'result', role: 'dialog', 'aria-label': `You scored ${x.score}` },
+    h('p', { class: 'moment-kicker' }, x.lives > 0 ? 'You held the light' : 'They got you'),
+    h('p', { class: 'result-score' }, x.score),
+    x.isBest ? h('p', { class: 'result-best' }, 'New best') : null,
+    h('div', { class: 'stats' },
+      h('div', {}, h('b', {}, x.kills), h('span', {}, 'stopped')), h('div', {}, h('b', {}, x.saved), h('span', {}, 'saved')), h('div', {}, h('b', {}, x.best), h('span', {}, 'best combo'))),
+    x.xp ? h('p', { class: 'moment-xp' }, `+${x.xp} XP`) : h('p', { class: 'fine' }, 'You’ve earned today’s Arena XP. Duels and new people still pay.'),
+    extras.length ? h('ul', { class: 'moment-extras' }, extras.map((t) => h('li', {}, t))) : null,
+    h('button', { class: 'go', onclick: practice }, 'Again'),
+    h('button', { class: 'go ghost', onclick: close }, 'Done'));
+}
+const rankLine = (name) => { const hat = HATS[rankOf(S.career.xp).index]; return `Rank up: ${name}. New hat: ${hat.name}`; };
 
 const MOMENTS = {
   bitten: (m) => (m.exposed
@@ -1239,6 +1534,10 @@ const MOMENTS = {
     : ['Saved.', `You cured ${m.exposed ? `${m.name}, who was a Sleeper` : m.name}.`]),
   immune: () => ['Immune.', 'Three allies. Nothing can bite you now. Go cure some zombies.'],
   horde: (m) => (m.exposed ? ['One of yours.', `${m.name} is a Sleeper. They look human to everyone but you.`] : ['Horde.', `You and ${m.name}, both zombies.`]),
+  again: (m) => ['Hello again.', m.text],
+  won: (m) => ['You win.', `You held out better than ${m.name}.`],
+  lost: (m) => ['Beaten.', `${m.name} held out better. Ask for a rematch.`],
+  draw: (m) => ['Dead even.', `You and ${m.name} scored the same.`],
   ally: (m) => (m.side === 'human'
     ? [`Ally ${m.allies} of ${ALLIES_FOR_IMMUNITY}`, `${m.name} has your back. ${ALLIES_FOR_IMMUNITY - m.allies} more and you’re immune.`]
     : ['Connected.', `You and ${m.name} keep each other now.`]),
@@ -1247,15 +1546,24 @@ const MOMENTS = {
 function momentCard() {
   const m = S.moment;
   const [big, line] = MOMENTS[m.kind](m);
-  const close = () => { S.moment = null; render(); };
+  const close = () => { clearTimeout(m.timer); S.moment = null; render(); };
+  m.timer ||= setTimeout(() => { if (S.moment === m) { S.moment = null; render(); } }, 6000); // from when it's first seen
+  const shown = m.shown; // a redraw shouldn't play the entrance again
+  m.shown = true;
   const xp = (m.gains || []).reduce((n, g) => n + g.xp, 0);
   const extras = [
     m.dareDone ? 'Daily dare done' : null,
-    m.rankUp ? `Rank up: ${m.rankUp}` : null,
+    m.rankUp ? rankLine(m.rankUp) : null,
     ...(m.unlocked || []).map((n) => `Badge: ${n}`),
   ].filter(Boolean);
-  return h('div', { class: 'moment', role: 'dialog', 'aria-label': big, onclick: close },
-    h('p', { class: 'moment-kicker' }, `Connected with ${m.name}`),
+  const bitten = m.kind === 'bite'; // only what both of us now know: they look like a zombie once I've bitten them
+  return h('div', { class: `moment${shown ? ' seen' : ''}`, 'data-kind': m.kind, role: 'dialog', 'aria-label': big, onclick: close },
+    h('div', { class: 'versus', 'aria-hidden': 'true' },
+      h('span', { class: 'fighter left' }, portrait(S.me.device, 132, { full: true, side: m.side, hat: S.me.hat })),
+      h('span', { class: 'clash' }),
+      h('span', { class: 'fighter right' }, portrait(m.device, 132, { full: true, side: bitten ? 'zombie' : '', hat: m.hat }))),
+    h('p', { class: 'moment-kicker' }, m.kicker),
+    m.scores ? h('p', { class: 'moment-scores' }, h('b', {}, m.scores[0]), ' to ', h('b', {}, m.scores[1])) : null,
     h('p', { class: 'moment-big' }, big),
     h('p', { class: 'moment-line' }, line),
     xp ? h('p', { class: 'moment-xp' }, `+${xp} XP`) : null,
@@ -1285,14 +1593,15 @@ function playScreen() {
   }[g.side];
   const pips = Array.from({ length: ALLIES_FOR_IMMUNITY }, (_, i) => h('i', { class: i < g.allies.length ? 'on' : '' }));
   return [
-    rankCard(),
-    dareCard(),
-    roleCard(g),
-    h('div', { class: 'hero' },
+    h('div', { class: 'hero stage' },
+      h('div', { class: 'stage-me', 'aria-hidden': 'true' }, portrait(S.me.device, 136, { full: true, side: g.side, hat: S.me.hat })),
       h('p', { class: 'kicker' }, `Outbreak · week ${weekNo}`),
       h('p', { class: 'state' }, sideName(g.side)),
       h('p', { class: 'sub' }, line),
       g.side === 'human' ? h('div', { class: 'pips', 'aria-label': `${g.allies.length} of ${ALLIES_FOR_IMMUNITY} allies` }, pips) : null),
+    dareCard(),
+    roleCard(g),
+    rankCard(),
     h('div', { class: 'stats' },
       h('div', {}, h('b', {}, g.allies.length), h('span', {}, g.allies.length === 1 ? 'ally' : 'allies')),
       h('div', {}, h('b', {}, g.bites), h('span', {}, 'bitten')),
@@ -1306,7 +1615,8 @@ function playScreen() {
     h('ul', { class: 'rules' },
       h('li', { style: '--c:var(--zombie)' }, h('span', { class: 'dot' }), h('span', {}, h('b', {}, 'Zombies'), ' bite the humans they connect with.')),
       h('li', { style: '--c:var(--human)' }, h('span', { class: 'dot' }), h('span', {}, h('b', {}, 'Humans'), ` with ${ALLIES_FOR_IMMUNITY} allies become immune.`)),
-      h('li', { style: '--c:var(--immune)' }, h('span', { class: 'dot' }), h('span', {}, h('b', {}, 'Immune'), ' people cure the zombies they connect with.'))),
+      h('li', { style: '--c:var(--immune)' }, h('span', { class: 'dot' }), h('span', {}, h('b', {}, 'Immune'), ' people cure the zombies they connect with.')),
+      h('li', { style: '--c:var(--ink)' }, h('span', { class: 'dot' }), h('span', {}, h('b', {}, 'Already connected?'), ' Win a duel and your side counts again.'))),
     h('p', { class: 'fine left' }, 'One phone in ten starts each week as a zombie. Some phones also get a secret role. Your side, role and rank live on this phone only.'),
   ];
 }
@@ -1322,7 +1632,8 @@ function rankCard() {
       h('div', {}, h('p', { class: 'kicker' }, 'Your rank'), h('p', { class: 'rank-name' }, r.name)),
       h('div', { class: `streak${streak ? ' lit' : ''}`, title: 'Days in a row you finished the daily dare' }, h('b', {}, streak), h('span', {}, streak === 1 ? 'day streak' : 'day streak'))),
     h('div', { class: 'bar', role: 'progressbar', 'aria-valuenow': r.pct, 'aria-valuemin': 0, 'aria-valuemax': 100 }, h('i', { style: `width:${r.pct}%` })),
-    h('p', { class: 'fine left' }, r.next ? `${c.xp} XP · ${r.toNext} to ${r.next}` : `${c.xp} XP · top rank`));
+    h('p', { class: 'fine left' }, r.next ? `${c.xp} XP · ${r.toNext} to ${r.next}` : `${c.xp} XP · top rank`),
+    h('ol', { class: 'trail', 'aria-label': 'Ranks and the hats they unlock' }, RANKS.map(([xp, name], i) => h('li', { class: i <= r.index ? 'got' : '' }, portrait(S.me.device, 44, { full: true, hat: HATS[i].id }), h('span', {}, name), h('small', {}, `${xp} XP`)))));
 }
 
 function dareCard() {
@@ -1377,11 +1688,17 @@ function youScreen() {
       h('div', { class: 'body' }, h('div', { class: 'name' }, 'You'))),
     h('main', { class: 'screen' },
       h('div', { class: 'hero' },
-        h('button', { class: 'photo-btn', 'aria-label': S.me.photo ? 'Change your photo' : 'Add a photo', onclick: () => document.getElementById('photo').click() }, avatar(S.me.name, S.game?.side, 'big', S.me.photo), h('span', { class: 'photo-add' }, S.me.photo ? 'Change' : 'Add photo')),
+        h('button', { class: 'photo-btn', 'aria-label': S.me.photo ? 'Change your photo' : 'Add a photo', onclick: () => document.getElementById('photo').click() }, avatar(S.me, S.game?.side, 'big', 112), h('span', { class: 'photo-add' }, S.me.photo ? 'Change' : 'Add photo')),
         h('input', { type: 'file', id: 'photo', accept: 'image/*', hidden: true, onchange: (e) => { setPhoto(e.target.files[0]); e.target.value = ''; } }),
         h('p', { class: 'you-name' }, S.me.name),
         h('p', { class: 'sub' }, `${sideName(S.game?.side)} · ${people} ${people === 1 ? 'person' : 'people'}`),
         S.me.photo ? h('button', { class: 'link', onclick: removePhoto }, 'Remove photo') : null),
+      h('div', { class: 'section' }, 'Your scout', h('span', {}, 'hats come with ranks')),
+      h('div', { class: 'hats' }, HATS.map((x, i) => {
+        const locked = i > rankOf(S.career?.xp || 0).index;
+        return h('button', { class: `hat${(S.me.hat || 'none') === x.id ? ' on' : ''}`, disabled: locked, 'aria-pressed': String((S.me.hat || 'none') === x.id), 'aria-label': locked ? `${x.name}, unlocks at ${RANKS[i][1]}` : x.name, onclick: () => wearHat(x.id) },
+          portrait(S.me.device, 54, { full: true, hat: x.id }), h('span', {}, locked ? RANKS[i][1] : x.name));
+      })),
       h('div', { class: 'section' }, 'Name'),
       h('form', {
         class: 'inline-form', onsubmit: async (e) => {
@@ -1398,11 +1715,12 @@ function youScreen() {
         h('p', {}, h('b', {}, 'Others never see your exact spot:'), ' only “right here” or “nearby”.')),
       h('div', { class: 'section' }, 'Privacy'),
       h('div', { class: 'card' },
-        h('p', {}, h('b', {}, 'Your photo is only for people you connect with.'), ' It’s cut small on this phone and sent sealed. Strangers on the radar see only your initial.'),
+        h('p', {}, h('b', {}, 'Your photo is only for people you connect with.'), ' It’s cut small on this phone and sent sealed. Strangers on the radar see your first name and your scout, which is made from your phone’s random ID.'),
         h('p', {}, h('b', {}, 'Everything lives on this phone.'), ' Your People, chats and game are stored here and nowhere else.'),
         h('p', {}, h('b', {}, 'We keep nothing.'), ' Our server passes sealed messages along without reading them, and forgets them within 10 minutes.'),
         h('p', {}, h('b', {}, 'Clear this site’s data and it’s gone.'), ' Download a copy if you want one.')),
       h('div', { class: 'card list-card' },
+        h('button', { 'aria-pressed': String(soundOn()), onclick: () => { setSound(!soundOn()); play('good'); render(); } }, soundOn() ? 'Sound and vibration: on' : 'Sound and vibration: off'),
         h('button', { onclick: download }, 'Download my data'),
         S.blocks.length ? h('button', { onclick: () => { S.blocks = []; changed(); toast('Unblocked everyone'); } }, `Unblock ${S.blocks.length} ${S.blocks.length === 1 ? 'person' : 'people'}`) : null,
         h('button', { class: 'danger', onclick: deleteEverything }, 'Delete everything')),
@@ -1418,7 +1736,7 @@ function youScreen() {
 }
 
 function download() {
-  const people = Object.values(S.peers).map(({ device, name, state, msgs }) => ({ device, name, state, messages: msgs }));
+  const people = Object.values(S.peers).map(({ device, name, state, msgs }) => ({ device, name, state, messages: msgs.map(({ duel: d, ...m }) => (d ? { ...m, duel: { mine: d.mine, theirs: d.theirs, result: d.result } } : m)) }));
   const data = { app: 'Tap', exported: new Date().toISOString(), me: { name: S.me.name, device: S.me.device }, people, blocked: S.blocks, outbreak: S.game, career: S.career };
   const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })), download: 'tap-data.json' });
   document.body.append(a);
@@ -1459,6 +1777,8 @@ function claim(steal = false) {
 
 function takenOver() {
   S.elsewhere = true;
+  S.round?.stop();
+  S.round = null;
   clearInterval(S.radar.timer);
   if (S.radar.watch !== null && navigator.geolocation) navigator.geolocation.clearWatch(S.radar.watch);
   Object.assign(S.radar, { watch: null, timer: null });
@@ -1473,7 +1793,7 @@ async function useHere() {
 
 function elsewhereScreen() {
   return [h('div', { class: 'screen' }, h('div', { class: 'start' },
-    h('div', { class: 'radar mini idle' }),
+    parade(),
     h('h1', { class: 'wordmark' }, 'Tap'),
     h('p', { class: 'lede' }, 'Tap is open in another tab or window.'),
     h('button', { class: 'go', onclick: useHere }, 'Use Tap here'),
@@ -1498,6 +1818,7 @@ async function start() {
     S.peers = data.peers || {};
     S.blocks = data.blocks || [];
     S.reports = data.reports || [];
+    S.declined = Object.fromEntries(Object.entries(data.declined || {}).filter(([, no]) => Date.now() - no.at < DAY_MS));
     S.game = data.game || null;
     S.career = data.career || freshCareer();
   } catch {
@@ -1538,11 +1859,14 @@ document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (S.ask) S.ask = null;
   else if (S.moment) S.moment = null;
+  else if (S.result) S.result = null;
+  else if (S.card) S.card = '';
   else if (S.chat) S.chat = null;
   else if (S.you) S.you = false;
   else return;
   render();
 });
+root.addEventListener('click', (e) => { if (e.target.closest('button:not(:disabled)')) play('tap'); });
 boot();
 
 // The app opens even with no signal, and quicker on a slow one: the app's own

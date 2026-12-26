@@ -14,6 +14,10 @@
 //   A Medic is a human with one dose: it cures the first zombie or Sleeper
 //   they connect with, and the Medic is safe from that bite.
 //
+// Connecting plays once per person a week. After that, two connected people can
+// duel in the Arena (see arena-sim.js): the winner's side acts on the loser, so
+// a zombie has to win to bite, and someone immune has to win to cure.
+//
 // It starts over every Monday. One phone in ten starts the week as a zombie,
 // picked by a hash of the week and the phone, so nobody can choose.
 export const SIDES = ['human', 'zombie', 'immune'];
@@ -132,4 +136,18 @@ export function meet(game, mine, them) {
   g.log.unshift({ at: Date.now(), kind: o.kind, text });
   g.log.length = Math.min(g.log.length, 50);
   return { game: g, kind: o.kind, text, exposed: !!o.exposed, spent: !!o.spent, myRole: me.role };
+}
+
+// duel applies a finished duel. Both phones know both scores and both sides as
+// they were when each played, so they agree. Only the winner's power counts:
+// the loser can't bite or cure, and a draw changes nothing. It returns the
+// same as meet, with kind 'won', 'lost' or 'draw' when no side changed.
+export function duel(game, mine, them, won) {
+  const o = outcome(mine, them);
+  const acts = won === true ? ['bite', 'cure'] : won === false ? ['bitten', 'cured'] : [];
+  if (acts.includes(o.kind)) return meet(game, mine, them);
+  const kind = won === true ? 'won' : won === false ? 'lost' : 'draw';
+  const text = { won: `You beat ${them.name} in a duel.`, lost: `${them.name} beat you in a duel.`, draw: `You and ${them.name} drew a duel.` }[kind];
+  const log = [{ at: Date.now(), kind, text }, ...game.log].slice(0, 50);
+  return { game: { ...game, log }, kind, text, exposed: false, spent: false, myRole: snap(mine).role };
 }

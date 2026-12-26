@@ -5,7 +5,14 @@ import { geohash } from './geo.js';
 import { newIdentity, deviceId, seal, open, signRequest, verifyText, b64 } from './crypto.js';
 import { isoWeek, outcome, meet, freshGame, thisWeek, startingSide, startingRole } from './game.js';
 import { checkVoice, isPhoto, pickMime, formatDuration, VOICE_MAX_BYTES, VOICE_MAX_SECONDS, PHOTO_MAX_CHARS } from './media.js';
-import { freshCareer, rankOf, record, todaysDare, dareInfo, dayKey, streakNow, DARES, BADGES, RANKS } from './career.js';
+import './arena.js'; // nothing to call without a screen, but it must at least load
+import './fx.js';
+import * as sim from './arena-sim.js';
+import { layout } from './world.js';
+import { lookOf, HATS } from './critter.js';
+import { duel as settle } from './game.js';
+import { normalMime } from './media.js';
+import { ARENA_XP_A_DAY, DUELS_PAID_A_DAY, freshCareer, rankOf, record, todaysDare, dareInfo, dayKey, streakNow, DARES, BADGES, RANKS } from './career.js';
 
 test('geohash matches the reference', () => {
   assert.equal(geohash(42.6, -5.6, 5), 'ezs42');
@@ -310,7 +317,7 @@ test('a rank-up is reported, and every badge can be earned', () => {
   const r = record({ ...freshCareer(), xp: 55 }, { type: 'meet', kind: 'ally' });
   assert.equal(r.rankUp, 'Drifter');
   assert.equal(record(freshCareer(), { type: 'meet', kind: 'ally' }).rankUp, null);
-  const c = { ...freshCareer(), best: 7, totals: { connects: 25, bites: 10, cures: 10, sleeperBites: 3, exposed: 1, immune: 1, weeksSurvived: 1, doses: 1 } };
+  const c = { ...freshCareer(), best: 7, totals: { connects: 25, bites: 10, cures: 10, sleeperBites: 3, exposed: 1, immune: 1, weeksSurvived: 1, doses: 1, duelWins: 1, saved: 50 }, arena: { best: 5000 } };
   assert.equal(BADGES.filter((b) => !b.test(c)).length, 0);
   assert.equal(new Set(BADGES.map((b) => b.id)).size, BADGES.length, 'unique ids');
 });
@@ -350,4 +357,120 @@ test('the recorder picks the first format the phone can make', () => {
 
 test('durations read like a clock', () => {
   assert.deepEqual([0, 4, 59.6, 61, 600].map(formatDuration), ['0:00', '0:04', '1:00', '1:01', '10:00']);
+});
+
+// ---- the Arena, duels, scouts ----
+
+// A pretend player who shoots whatever zombie is closest.
+function botRun(seed, every = 11) {
+  const s = sim.newRound(seed), run = [];
+  while (!s.over) {
+    let shot = null;
+    if (s.tick % every === 0) {
+      const far = (e) => Math.hypot(e.x - sim.FIELD.cx, e.y - sim.FIELD.cy);
+      const e = s.ents.filter((x) => x.kind !== 'person').sort((a, b) => far(a) - far(b))[0];
+      if (e) shot = [Math.min(1000, Math.max(0, Math.round(e.x))), Math.min(1500, Math.max(0, Math.round(e.y)))];
+    }
+    if (shot) run.push(s.tick, ...shot);
+    sim.step(s, shot);
+  }
+  return { run, score: s.score };
+}
+
+test('a round replays to exactly the same score, and different seeds differ', () => {
+  const scores = new Set();
+  for (let seed = 1; seed <= 20; seed++) {
+    const { run, score } = botRun(seed * 104729);
+    assert.equal(sim.replay(seed * 104729, run).score, score);
+    assert.ok(score > 1000, `a decent player scores: ${score}`);
+    scores.add(score);
+  }
+  assert.ok(scores.size > 10);
+});
+
+test('the rules pin down one known round, so an accidental change is noticed', () => {
+  const { run } = botRun(12345);
+  assert.ok(sim.replay(12345, []).score < 100, 'doing nothing scores next to nothing');
+  assert.equal(sim.replay(12345, run).score, botRun(12345).score);
+  assert.ok(sim.replay(12345, []).tick < sim.ROUND_TICKS / 2, 'and quickly');
+});
+
+test('a made-up run is refused', () => {
+  const { run } = botRun(7);
+  const bad = [
+    null, 'x', [1, 2], [1.5, 2, 3], [-1, 2, 3], [0, -5, 3], [0, 5, 99999], [0, 1, 1, 1, 1, 1], // too fast
+    [10, 1, 1, 5, 1, 1], // back in time
+    [sim.ROUND_TICKS + 1, 1, 1],
+    [...run, ...Array.from({ length: 3000 }, () => 1)],
+  ];
+  for (const b of bad) assert.equal(sim.replay(7, b), null, JSON.stringify(b)?.slice(0, 40));
+  assert.equal(sim.replay('7', run), null);
+  assert.equal(sim.replay(7, [sim.ROUND_TICKS - 5, 1, 1]), null, 'a shot after the round was already lost');
+});
+
+test('both phones agree on a duel, and only the winner’s side acts', () => {
+  const people = [
+    ...['human', 'zombie', 'immune'].map((side) => ({ side, role: null })), { side: 'human', role: 'sleeper' }, { side: 'human', role: 'medic' },
+  ];
+  const pairs = { bite: 'bitten', cure: 'cured', bitten: 'bite', cured: 'cure', won: 'lost', lost: 'won', draw: 'draw' };
+  const g = (x) => ({ ...freshGame('2026-W50', x.side, x.role) });
+  for (const a of people) {
+    for (const b of people) {
+      for (const won of [true, false, null]) {
+        const mine = settle(g(a), a, { device: 'b', name: 'B', ...b }, won);
+        const theirs = settle(g(b), b, { device: 'a', name: 'A', ...a }, won === null ? null : !won);
+        assert.equal(theirs.kind, pairs[mine.kind], `${JSON.stringify([a, b, won])}: ${mine.kind} / ${theirs.kind}`);
+        if (won === true) assert.ok(['bite', 'cure', 'won'].includes(mine.kind));
+        if (won === true) assert.equal(mine.game.side, a.side, 'a winner never changes side');
+      }
+    }
+  }
+  assert.equal(settle(g(people[0]), people[0], { device: 'z', name: 'Z', side: 'zombie' }, false).game.side, 'zombie');
+  assert.equal(settle(g(people[0]), people[0], { device: 'z', name: 'Z', side: 'zombie' }, true).game.side, 'human');
+});
+
+test('Arena and duel XP stop at a daily limit, and an older career still works', () => {
+  let c = freshCareer();
+  delete c.arena; delete c.totals.duels; delete c.totals.duelWins; delete c.totals.saved; // from before the Arena
+  for (let i = 0; i < 20; i++) c = record(c, { type: 'round', score: 3000, saved: 5 }, NOON(14)).career;
+  assert.equal(c.xp, ARENA_XP_A_DAY);
+  assert.equal(c.arena.best, 3000);
+  assert.ok(c.badges.includes('keeper'));
+  for (let i = 0; i < 20; i++) c = record(c, { type: 'duel', kind: 'won', won: true }, NOON(14)).career;
+  assert.equal(c.xp, ARENA_XP_A_DAY + DUELS_PAID_A_DAY * 25);
+  assert.equal(c.totals.duelWins, 20);
+  assert.ok(record(c, { type: 'round', score: 3000, saved: 0 }, NOON(15)).career.xp > c.xp, 'a new day pays again');
+});
+
+test('on the radar nobody stands on anybody, and people keep to their own ring', () => {
+  for (const n of [1, 2, 7, 14, 30]) {
+    for (let k = 0; k < 20; k++) {
+      const people = Array.from({ length: n }, (_, i) => ({ device: `crowd-${k}-${i}`, near: i % 3 ? 'nearby' : 'here' }));
+      const spots = layout(people);
+      const at = people.map((p) => ({ ...spots.get(p.device), near: p.near }));
+      const least = n > 18 ? 0.1 : n > 9 ? 0.16 : 0.3;
+      for (let i = 0; i < n; i++) {
+        const r = Math.hypot(at[i].x, at[i].y);
+        assert.ok(at[i].near === 'here' ? r <= 0.6 : r > 0.6 && r < 1, `ring: ${r}`);
+        assert.ok(r > 0.25, 'not on top of you');
+        for (let j = i + 1; j < n; j++) assert.ok(Math.hypot(at[i].x - at[j].x, at[i].y - at[j].y) > least, `${n} people, two are ${Math.hypot(at[i].x - at[j].x, at[i].y - at[j].y)} apart`);
+      }
+      assert.deepEqual(layout(people), spots, 'the same people stand in the same places');
+    }
+  }
+});
+
+test('a scout depends only on the phone id, and there are many of them', () => {
+  assert.deepEqual(lookOf('abc'), lookOf('abc'));
+  const seen = new Set(Array.from({ length: 400 }, (_, i) => { const l = lookOf(`phone${i}`); return l.coat[0] + l.top + l.eyes; }));
+  assert.ok(seen.size > 150, `${seen.size} different`);
+  assert.equal(HATS.length, RANKS.length, 'one hat a rank');
+});
+
+test('voice formats are recognised however a browser writes them', () => {
+  assert.equal(normalMime('audio/ogg; codecs=opus'), 'audio/ogg;codecs=opus');
+  assert.equal(normalMime('audio/webm; codecs="opus"'), 'audio/webm;codecs=opus');
+  assert.equal(normalMime('audio/mp4;codecs=mp4a.40.2'), 'audio/mp4');
+  assert.equal(normalMime('audio/wav'), '');
+  assert.equal(normalMime('text/html'), '');
 });

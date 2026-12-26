@@ -15,6 +15,8 @@ after each step.
 - voice messages: record, cancel, deliver, play to the end; profile photos:
   strangers never see them, connections do, removal reaches them
 - the radar lists the nearest 30 in a crowd (server tests)
+- the Arena alone, and duels: two phones play the same round and agree who won
+- repeated requests after a decline, a yes that came too late, reporting a stranger
 - leaving, reporting, blocking, three-strikes
 - offline phones, sleeping phones, resends, receipts
 - a message received just before the page dies

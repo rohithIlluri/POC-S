@@ -10,8 +10,7 @@ This file is for whoever runs Tap: what to do when something comes in.
 
 > These documents were drafted without a lawyer. Before a public launch,
 > have a US lawyer review the Terms and Privacy policy, especially the
-> liability cap, governing-law clause (it names "the state in which the
-> operator lives": put the actual state in), and whether to add an
+> liability cap, the governing-law clause (Missouri), and whether to add an
 > arbitration clause.
 
 ## What we can and cannot see

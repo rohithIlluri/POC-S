@@ -31,6 +31,30 @@ Every claim on the new legal pages was checked against the code.
 | **Pages that weren't accurate**: microphone "while you hold" (it's a tap), rows "deleted" at 30 s (hidden, then erased by the next request), a download that "has everything" (no photos or voice), and "never your exact spot" with no mention of location faking. | Corrected. |
 | **Turning the radar off could be undone** for up to 30 s by an update already on its way. | The phone leaves again when that update returns. |
 
+### Third review (26 December, all of it again)
+
+Every file was read again with one question: what breaks, or can be abused, once
+strangers use this?
+
+| Finding | Fix |
+|---|---|
+| **A radar poll asked the database about each person nearby, one at a time.** 150 people meant 150 queries per poll, each a network trip on Vercel. | One query for everyone. 150 nearby: 10.6 ms to 1.7 ms, with the database on the same machine. |
+| **A big inbox could be lost.** Everything waiting was sent in one response, after being emptied. Vercel refuses responses over 4.5 MB. | At most 3 MB at a time. |
+| **Declining didn't stop anyone.** The same person could ask again at once, for ever, with a buzz each time. | After two declines in a day, their requests don't reach you. They aren't told. At most 20 requests wait at once. |
+| **Nobody could be reported without connecting first**, however offensive their name on the radar. | Tapping someone opens their card, with Report and block on it. |
+| **A late yes was one-sided** (risk 9 before). | The other phone says it stopped waiting, and the connection is undone. |
+| **A full phone could freeze Tap, or lose messages.** A failed save was never noticed; messages were then confirmed as received. | The failure is caught, and nothing is confirmed until it is saved. |
+| **The browser may clear a site's storage by itself**, and everything lives there. | Tap asks the browser to keep it. Browsers may still say no. |
+| **Losing the location signal for a moment turned the radar off.** | It stays on where you last were. |
+| **Friends could connect and remove each other all day for XP.** | A person counts once a week. |
+| **Dares pushed people to message strangers** ("Say hi to 3 people"), and most were impossible alone. | Replaced with Arena dares. |
+| **Any redraw scrolled you to the top**, and cut off Japanese, Chinese or Korean words being typed. | Both fixed. |
+| **A message that never arrived lost its label after a day.** | It says "Not delivered". |
+| **Names could hide invisible or right-to-left characters**, to look blank or like someone else. | Removed. |
+| **Some browsers' voice clips could be refused** because they write the format differently. | Formats are matched properly. Not yet tried on those phones. |
+| **After a day off the radar, only a reload brought it back**; private browsing got stuck on "Starting…". | A "Try again" button; a clear message. |
+| **The weekly game stopped once you'd connected with everyone you know.** | Duels. See the Arena in the README. |
+
 ## 2. Open risks, most serious first
 
 1. **Age assurance is a checkbox.** Omegle's shutdown came after a lawsuit
@@ -68,9 +92,11 @@ Every claim on the new legal pages was checked against the code.
 8. **Legal pages.** Done: Safety, Community rules, Terms and Privacy pages
    are live in the app, and `TRUST_AND_SAFETY.md` says how to handle reports.
    They still need a lawyer's review.
-9. **A late yes can be one-sided.** If someone accepts just as the request
-   expires or is taken back, their phone shows a connection the other doesn't.
-   Their messages then stay on "Sent". Found by reading the code; rare.
+9. ~~A late yes can be one-sided.~~ Fixed.
+10. **Duels trust how a round was played.** Scores are checked by replaying the
+    taps, but a bot, or practising a round before sending it, isn't caught.
+11. **The new look has only been seen in desktop Chromium.** The radar and Arena
+    draw all the time they're open, so check heat and battery on an older phone.
 
 ## 3. Product fit
 

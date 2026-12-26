@@ -59,6 +59,8 @@ async function onboard(p) {
   await p.page.waitForSelector('text=Turn on radar');
 }
 const on = (p) => p.page.click('text=Turn on radar');
+// Tapping someone on the radar opens their card; Connect is on it.
+async function meetOnRadar(p, name) { await blip(p, name).dispatchEvent('click'); await p.page.click('.player button.go:has-text("Connect")'); }
 const blip = (p, name) => p.page.locator(`.blip[aria-label^="${name}:"]`);
 async function waitBlip(p, name, t = 20000) { await blip(p, name).waitFor({ timeout: t }); }
 async function tab(p, name) { await p.page.click(`role=tab[name="${name}"]`); }
@@ -82,7 +84,7 @@ async function dismissMoment(p) {
 async function startChat(a, b) { // a asks to connect, b accepts: both are connected, with the chat open
   for (const p of [a, b]) { await home(p); await tab(p, 'Radar'); }
   await waitBlip(a, b.name);
-  await blip(a, b.name).dispatchEvent('click');
+  await meetOnRadar(a, b.name);
   await incomingPill(b).waitFor({ timeout: 15000 });
   await incomingPill(b).click();
   await b.page.waitForSelector('.chat-head');
@@ -214,7 +216,7 @@ async function scenario(name, fn) {
     await ben.page.waitForSelector('text=Turn on radar');
     check('radar stays off after reload when you turned it off', true);
     await ada.page.reload();
-    await ada.page.waitForSelector('.radar.live', { timeout: 10000 });
+    await ada.page.waitForSelector('.world.live', { timeout: 10000 });
     check('radar resumes on reload when you left it on', true);
   });
 
@@ -223,7 +225,7 @@ async function scenario(name, fn) {
     const ben = await phone('Ben', L(3) + 0.0002, LON);
     await on(ada); await on(ben);
     await waitBlip(ada, 'Ben'); await waitBlip(ben, 'Ada');
-    await blip(ada, 'Ben').dispatchEvent('click');
+    await meetOnRadar(ada, 'Ben');
     await incomingPill(ben).waitFor({ timeout: 15000 });
     check('Ben sees a connect request from Ada', (await ben.page.textContent('.row.incoming .name')) === 'Ada' && (await ben.page.textContent('.section:has-text("Wants to connect")')).includes('Wants to connect'));
     check('Ada sees Ben as Waiting…', (await ada.page.locator('.row:has-text("Ben") .pill.waiting').count()) === 1);
@@ -234,7 +236,7 @@ async function scenario(name, fn) {
     check('declined: no request rows on either side', (await ben.page.locator('.row.incoming').count()) === 0);
     check('and no chat was ever opened', (await ada.page.locator('.chat-head').count()) === 0 && (await ben.page.locator('.chat-head').count()) === 0);
     // both ask at the same moment: that is a yes both ways
-    await Promise.all([blip(ada, 'Ben').dispatchEvent('click'), blip(ben, 'Ada').dispatchEvent('click')]);
+    await Promise.all([meetOnRadar(ada, 'Ben'), meetOnRadar(ben, 'Ada')]);
     await ada.page.waitForSelector('.chat-head', { timeout: 20000 });
     await ben.page.waitForSelector('.chat-head', { timeout: 20000 });
     await dismissMoment(ada); await dismissMoment(ben);
@@ -251,6 +253,7 @@ async function scenario(name, fn) {
     await waitBlip(ada, '<b>Ben</b>'.replace(/[<>/]/g, (c) => c)).catch(() => {});
     await ada.page.waitForSelector('.blip', { timeout: 20000 });
     await ada.page.locator('.blip').first().click();
+    await ada.page.click('.player button.go');
     await incomingPill(ben).waitFor({ timeout: 15000 });
     await incomingPill(ben).click();
     await ben.page.waitForSelector('.chat-head');
@@ -309,7 +312,7 @@ async function scenario(name, fn) {
     for (const p of [ada, ben]) await patchGame(p, { side: 'human', start: 'human', allies: [], bites: 0, cures: 0, log: [] }); // no random zombie or role in this one
     await on(ada); await on(ben);
     await startChat(ada, ben);
-    check('icebreaker chips show before you speak', (await ada.page.locator('.chip').count()) === 3);
+    check('icebreaker chips show before you speak', (await ada.page.locator('.chip').count()) === 4);
     await ada.page.click('.chip:has-text("Hey")');
     await bubble(ben, 'Hey').waitFor({ timeout: 15000 });
     await say(ben, 'hi back');
@@ -374,7 +377,7 @@ async function scenario(name, fn) {
     await patchGame(h2, { side: 'human', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
     await on(h1); await on(h2);
     await waitBlip(h1, 'Hope');
-    await blip(h1, 'Hope').dispatchEvent('click');
+    await meetOnRadar(h1, 'Hope');
     await incomingPill(h2).waitFor({ timeout: 15000 });
     await incomingPill(h2).click();
     await h1.page.waitForSelector('.moment', { timeout: 20000 });
@@ -403,7 +406,7 @@ async function scenario(name, fn) {
     const ada = await phone('Ada', L(10), LON), ben = await phone('Ben', L(10) + 0.0002, LON);
     await on(ada); await on(ben);
     await waitBlip(ada, 'Ben');
-    await blip(ada, 'Ben').dispatchEvent('click');
+    await meetOnRadar(ada, 'Ben');
     await incomingPill(ben).waitFor({ timeout: 15000 });
     await openChatWith(ada, 'Ben');
     check('while waiting, Ada’s chat with Ben can’t be typed in', await ada.page.locator('input[id^=say-]').isDisabled());
@@ -436,7 +439,7 @@ async function scenario(name, fn) {
     for (const p of [zed, ...rs, watcher]) await on(p);
     await waitBlip(zed, 'R1'); await waitBlip(watcher, 'Zed');
     for (const [i, r] of rs.entries()) {
-      await blip(zed, r.name).dispatchEvent('click');
+      await meetOnRadar(zed, r.name);
       await incomingPill(r).waitFor({ timeout: 15000 });
       await incomingPill(r).click();
       await r.page.waitForSelector('.chat-head');
@@ -673,7 +676,7 @@ async function scenario(name, fn) {
     // a asks, b accepts; read what each phone is told before dismissing it
     const meetAndRead = async (a, b) => {
       await waitBlip(a, b.name);
-      await blip(a, b.name).dispatchEvent('click');
+      await meetOnRadar(a, b.name);
       await incomingPill(b).waitFor({ timeout: 15000 });
       await incomingPill(b).click();
       const read = async (p) => { await p.page.waitForSelector('.moment', { timeout: 40000 }); const t = await p.page.textContent('.moment'); await p.page.waitForTimeout(600); await p.page.click('.moment'); return t; };
@@ -865,7 +868,7 @@ async function scenario(name, fn) {
       page.on('console', (m) => { if (m.type() === 'error') errs.push(m.text()); });
       const res = await page.goto(pat.base + file);
       const text = await page.textContent('main');
-      check(`${file} loads with its own styles and says what it should`, res.status() === 200 && words.every((w) => text.includes(w)) && errs.length === 0 && (await page.evaluate(() => getComputedStyle(document.body).backgroundColor)) === 'rgb(8, 8, 10)');
+      check(`${file} loads with its own styles and says what it should`, res.status() === 200 && words.every((w) => text.includes(w)) && errs.length === 0 && (await page.evaluate(() => getComputedStyle(document.body).backgroundColor)) === 'rgb(12, 29, 36)');
       await page.close();
     }
     await onboard(pat);
@@ -878,7 +881,7 @@ async function scenario(name, fn) {
     const vic = await phone('Vic', L(32), LON), cad = await phone('Cad', L(32) + 0.0002, LON);
     await on(vic); await on(cad);
     await waitBlip(cad, 'Vic');
-    await blip(cad, 'Vic').dispatchEvent('click');
+    await meetOnRadar(cad, 'Vic');
     await vic.page.waitForSelector('.row.incoming');
     await vic.page.click('.row.incoming .row-open');
     check('a request can be opened without accepting it', (await vic.page.locator('.connect-bar button:has-text("Accept")').count()) === 1);
@@ -939,7 +942,7 @@ async function scenario(name, fn) {
       await on(troll);
       await waitBlip(troll, 'Tia');
       await troll.page.evaluate(() => 0);
-      await blip(troll, 'Tia').dispatchEvent('click');
+      await meetOnRadar(troll, 'Tia');
       await tia.page.waitForSelector(`.row.incoming:has-text("T${i}")`);
       await tab(troll, 'Chats');
       await troll.page.click('button.row:has-text("Tia")');
@@ -961,6 +964,142 @@ async function scenario(name, fn) {
     await tia.page.unroute('**/v1/radar');
     await waitBlip(tia, 'Uma');
     check('and a phone told to slow down recovers by itself', true);
+  });
+
+  await scenario('21. Duels: both play the same round, and the winner’s side counts', async () => {
+    const sim = await import('../web/arena-sim.js');
+    const SEED = 20261226;
+    // what a decent player would do in that round
+    const shots = [];
+    for (const s = sim.newRound(SEED); !s.over;) {
+      const far = (e) => Math.hypot(e.x - 500, e.y - 750);
+      const e = s.tick % 14 === 0 && s.ents.filter((x) => x.kind !== 'person').sort((a, b) => far(a) - far(b))[0];
+      const shot = e ? [Math.min(1000, Math.max(0, Math.round(e.x))), Math.min(1500, Math.max(0, Math.round(e.y)))] : null;
+      if (shot) shots.push([s.tick, ...shot]);
+      sim.step(s, shot);
+    }
+    const playWell = async (p) => {
+      await p.page.waitForSelector('.arena');
+      await p.page.waitForFunction(() => document.querySelector('.arena-banner').textContent === '1');
+      const from = Date.now() + 1000;
+      const k = Math.min(390 / 1000, 780 / 1500), oy = (780 - 1500 * k) / 2;
+      for (const [tick, x, y] of shots) {
+        const wait = from + (tick * 1000) / 30 - Date.now();
+        if (wait > 0) await sleep(wait);
+        if (!(await p.page.locator('.arena').count())) break;
+        await p.page.mouse.click(Math.min(389, x * k), oy + y * k);
+      }
+      await p.page.waitForSelector('.arena', { state: 'detached', timeout: 60000 });
+    };
+    const ada = await phone('Ada', L(34), LON), ben = await phone('Ben', L(34) + 0.0002, LON);
+    for (const p of [ada, ben]) await patchGame(p, { side: 'human', start: 'human', allies: [], bites: 0, cures: 0, log: [] });
+    await on(ada); await on(ben);
+    await startChat(ada, ben);
+    await patchGame(ada, { side: 'zombie' });
+    await ada.page.evaluate((seed) => { const real = crypto.getRandomValues.bind(crypto); crypto.getRandomValues = (a) => { if (a instanceof Uint32Array) { a[0] = seed; return a; } return real(a); }; }, SEED);
+    await home(ben); await tab(ben, 'Radar');
+    await openChatWith(ada, 'Ben');
+    await ada.page.click('.duel-btn');
+    await playWell(ada);
+    await ada.page.waitForSelector('.duel-card:has-text("Waiting for Ben")');
+    const scored = Number((await ada.page.textContent('.duel-card .duel-line')).match(/\d+/)[0]);
+    check('Ada plays her round and sends it', scored > 300, String(scored));
+    await ben.page.waitForSelector('.tabs .badge', { timeout: 20000 });
+    await tab(ben, 'Arena');
+    check('Ben sees the same score, worked out on his own phone', (await ben.page.textContent('.row.challenged .meta')).includes(`Scored ${scored}.`), await ben.page.textContent('.row.challenged .meta'));
+    await ben.page.screenshot({ path: SHOTS + 'arena-lobby.png' });
+    await ben.page.click('.row.challenged .pill');
+    await ben.page.waitForSelector('.arena');
+    const read = async (p) => { await p.page.waitForSelector('.moment', { timeout: 60000 }); const t = await p.page.textContent('.moment'); await p.page.click('.moment', { force: true }); return t; };
+    const bm = await read(ben), am = await read(ada); // Ben did nothing, so he lost
+    check('Ben lost to a zombie, so he’s bitten', /Bitten/.test(bm), bm);
+    check('Ada won, and her phone agrees', /You bit Ben/.test(am) && am.includes(String(scored)), am);
+    check('Ben is a zombie now', (await outbreak(ben)).state === 'Zombie');
+    await openChatWith(ben, 'Ada');
+    check('the chat keeps the result', /Ada won/.test(await ben.page.textContent('.duel-card')));
+    check('nothing about the duel crossed the wire in the open', !/"duel|"run"|"seed"/.test(everyBody.join('\n')));
+    check('the next duel is open again', await ben.page.locator('.duel-btn').isEnabled());
+  });
+
+  await scenario('22. The Arena alone, hats, and staying where you are', async () => {
+    const solo = await phone('Solo', L(35), LON);
+    await tab(solo, 'Arena');
+    await solo.page.click('.poster .go');
+    await solo.page.waitForSelector('.arena');
+    await solo.page.click('.arena-quit');
+    check('a round can be left', (await solo.page.locator('.arena').count()) === 0 && (await solo.page.locator('.result').count()) === 0);
+    await solo.page.click('.poster .go');
+    await solo.page.waitForSelector('.result', { timeout: 60000 });
+    check('a finished round shows its score', /^\d+$/.test((await solo.page.textContent('.result-score')).trim()));
+    await solo.page.click('.result >> text=Done');
+    await sleep(500);
+    const saved = (await idb(solo.page, 'data')).career.arena;
+    check('and counts as a round on this phone', saved.rounds === 1, JSON.stringify(saved));
+    check('practising alone sends nothing to the server', count('presence', "name = 'Solo'") === 0);
+
+    await solo.page.click('button.me');
+    check('hats are locked until their rank', (await solo.page.locator('.hat:disabled').count()) === 5);
+    await solo.page.locator('main.screen').evaluate((el) => { el.scrollTop = 300; });
+    await solo.page.fill('#rename', 'Solo Two');
+    await solo.page.press('#rename', 'Enter');
+    await solo.page.waitForSelector('.toast:has-text("Saved")');
+    await solo.page.waitForSelector('.toast', { state: 'detached' });
+    const top = await solo.page.locator('main.screen').evaluate((el) => el.scrollTop);
+    check('a redraw doesn’t throw you back to the top', top > 200, String(top));
+    await solo.page.click('text=Sound and vibration: on');
+    check('sound can be turned off', (await solo.page.locator('text=Sound and vibration: off').count()) === 1);
+
+    await solo.page.click('.chat-head .back');
+    await tab(solo, 'Radar');
+    await on(solo);
+    await solo.page.waitForSelector('.world.live');
+    await solo.page.waitForSelector('.radar-hint:has-text("first one")', { timeout: 15000 });
+    await solo.ctx.setGeolocation(null); // no signal for a moment, as indoors
+    await sleep(5000);
+    check('losing the location signal for a moment doesn’t turn the radar off', (await solo.page.locator('.world.live').count()) === 1 && count('presence', "name = 'Solo Two'") === 1);
+  });
+
+  await scenario('23. Requests: reporting a stranger, repeated asks, and a yes that came too late', async () => {
+    const ann = await phone('Ann', L(36), LON), bo = await phone('Bo', L(36) + 0.0002, LON);
+    await on(ann); await on(bo);
+    for (let i = 1; i <= 2; i++) {
+      await waitBlip(ann, 'Bo');
+      await meetOnRadar(ann, 'Bo');
+      await incomingPill(bo).waitFor({ timeout: 15000 });
+      await bo.page.click('.row.incoming .icon-btn');
+      await ann.page.waitForSelector('.toast:has-text("didn’t accept")', { timeout: 15000 });
+    }
+    await meetOnRadar(ann, 'Bo');
+    await sleep(7000);
+    check('after two declines, a third request doesn’t bother Bo', (await bo.page.locator('.row.incoming').count()) === 0);
+    check('and Ann just sees that nobody has answered', /Waiting/.test(await ann.page.textContent('.list .pill')));
+
+    const cy = await phone('Cy', L(37), LON), di = await phone('Di', L(37) + 0.0002, LON);
+    await on(cy); await on(di);
+    await waitBlip(cy, 'Di');
+    await meetOnRadar(cy, 'Di');
+    await incomingPill(di).waitFor({ timeout: 15000 });
+    cy.expectErrors = true;
+    await cy.page.route('**/v1/send', (r) => r.abort()); // the "never mind" gets lost
+    await blip(cy, 'Di').dispatchEvent('click');
+    await cy.page.click('.player >> text=Take it back');
+    await cy.page.unroute('**/v1/send');
+    await incomingPill(di).click();
+    await di.page.waitForSelector('.toast:has-text("had stopped waiting")', { timeout: 30000 });
+    check('a yes that came too late is undone, so neither thinks they’re connected', Object.keys((await idb(di.page, 'data')).peers).length === 0 || (await sleep(500), Object.keys((await idb(di.page, 'data')).peers).length === 0));
+
+    const eve = await phone('Eve', L(38), LON), rude = await phone('Rude name', L(38) + 0.0002, LON);
+    await on(eve); await on(rude);
+    await waitBlip(eve, 'Rude name');
+    const id = await deviceOf(rude);
+    await blip(eve, 'Rude name').dispatchEvent('click');
+    await eve.page.screenshot({ path: SHOTS + 'player-card.png' });
+    await eve.page.click('.player >> text=Report and block');
+    await eve.page.click('.sheet button.danger-fill');
+    await eve.page.waitForFunction(() => !document.querySelector('.blip'), null, { timeout: 10000 });
+    for (let k = 0; k < 20 && !count('reports', `about = '${id}'`); k++) await sleep(250);
+    check('someone on the radar can be reported without connecting first', count('reports', `about = '${id}'`) === 1);
+    check('and hears nothing about it', (await rude.page.locator('.row.incoming').count()) === 0 && Object.keys((await idb(rude.page, 'data'))?.peers || {}).length === 0);
   });
 
   // final accounting

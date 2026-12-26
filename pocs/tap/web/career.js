@@ -2,7 +2,9 @@
 // streak, and badges. Like the game it lives on the phone only. Everything
 // here is a pure function of the career and the day, so it is easy to test.
 
-export const XP = { connect: 10, bite: 15, cure: 25, immune: 30, bitten: 5, cured: 5, horde: 10, ally: 10, exposed: 20, dare: 40, survive: 50, sayHi: 2 };
+export const XP = { connect: 10, bite: 15, cure: 25, immune: 30, bitten: 5, cured: 5, horde: 10, ally: 10, exposed: 20, dare: 40, survive: 50, sayHi: 2, duel: 10, duelWin: 15 };
+export const ARENA_XP_A_DAY = 40; // practice pays, but meeting people pays more
+export const DUELS_PAID_A_DAY = 5;
 
 export const RANKS = [
   [0, 'Rookie'], [60, 'Drifter'], [160, 'Scout'], [360, 'Ranger'], [720, 'Hunter'], [1500, 'Legend'],
@@ -11,7 +13,8 @@ export const RANKS = [
 export function freshCareer() {
   return {
     xp: 0, streak: 0, best: 0, lastDay: '', dare: null, badges: [],
-    totals: { connects: 0, bites: 0, cures: 0, sleeperBites: 0, exposed: 0, immune: 0, weeksSurvived: 0, doses: 0 },
+    totals: { connects: 0, bites: 0, cures: 0, sleeperBites: 0, exposed: 0, immune: 0, weeksSurvived: 0, doses: 0, duels: 0, duelWins: 0, saved: 0 },
+    arena: { best: 0, rounds: 0, day: '', xp: 0, duels: 0 },
   };
 }
 
@@ -48,13 +51,18 @@ export function streakNow(career, now = new Date()) {
 // ---- dares ----
 
 // Each dare is about what you do, never where you go: nobody is asked to
-// approach strangers or go anywhere. `counts` names the events that move it.
+// approach strangers or go anywhere, and at least one can be done alone, any
+// day. `counts` names the events that move it. Retired ones are no longer
+// handed out, but a phone may still be holding one.
 export const DARES = [
-  { id: 'connect2', text: 'Connect with 2 people', need: 2, counts: ['connect'] },
-  { id: 'hi3', text: 'Say hi to 3 people', need: 3, counts: ['hi'] },
+  { id: 'round1', text: 'Play a round in the Arena', need: 1, counts: ['round'] },
+  { id: 'score', text: 'Score 2,000 in one Arena round', need: 1, counts: ['score'] },
+  { id: 'save', text: 'Save 8 people in one Arena round', need: 1, counts: ['save'] },
+  { id: 'connect2', text: 'Connect with 2 people', need: 2, counts: ['connect'], retired: true },
+  { id: 'hi3', text: 'Say hi to 3 people', need: 3, counts: ['hi'], retired: true },
   { id: 'ally1', text: 'Make a new ally', need: 1, counts: ['ally'], sides: ['human'] },
   { id: 'bite1', text: 'Bite someone', need: 1, counts: ['bite'], sides: ['zombie'] },
-  { id: 'bite2', text: 'Bite 2 humans', need: 2, counts: ['bite'], sides: ['zombie'] },
+  { id: 'bite2', text: 'Bite 2 humans', need: 2, counts: ['bite'], sides: ['zombie'], retired: true },
   { id: 'cure1', text: 'Cure a zombie', need: 1, counts: ['cure'], sides: ['immune'] },
   { id: 'connect1', text: 'Connect with someone new', need: 1, counts: ['connect'] },
 ];
@@ -70,7 +78,7 @@ async function hashN(text) {
 export async function todaysDare(career, side, device, now = new Date()) {
   const day = dayKey(now);
   if (career.dare?.day === day) return career;
-  const pool = DARES.filter((d) => !d.sides || d.sides.includes(side));
+  const pool = DARES.filter((d) => !d.retired && (!d.sides || d.sides.includes(side)));
   const d = pool[(await hashN(`dare|${day}|${device}`)) % pool.length];
   return { ...career, dare: { day, id: d.id, have: 0, done: false } };
 }
@@ -92,6 +100,9 @@ export const BADGES = [
   { id: 'week', name: 'Unstoppable', hint: 'Keep a 7-day streak.', test: (c) => c.best >= 7 },
   { id: 'plague', name: 'Contagion', hint: 'Bite 10 people.', test: (c) => c.totals.bites >= 10 },
   { id: 'doctor', name: 'Plague doctor', hint: 'Cure 10 people.', test: (c) => c.totals.cures >= 10 },
+  { id: 'duelist', name: 'Duelist', hint: 'Win a duel.', test: (c) => (c.totals.duelWins || 0) >= 1 },
+  { id: 'sharp', name: 'Sharpshooter', hint: 'Score 5,000 in one Arena round.', test: (c) => (c.arena?.best || 0) >= 5000 },
+  { id: 'keeper', name: 'Lamp keeper', hint: 'Save 50 people in the Arena.', test: (c) => (c.totals.saved || 0) >= 50 },
   { id: 'local', name: 'Local legend', hint: 'Connect with 25 people.', test: (c) => c.totals.connects >= 25 },
 ];
 
@@ -99,9 +110,10 @@ export const BADGES = [
 
 // record applies one thing that happened and returns the new career, plus what
 // to tell the person: gains (XP lines), badges unlocked, whether the dare is done.
-// ev: { type: 'hi' } or { type: 'meet', kind, exposed, spent, myRole } or { type: 'week', side, played }
+// ev: { type: 'hi' } or { type: 'round', score, saved } or { type: 'duel', kind, … } or { type: 'meet', kind, exposed, spent, myRole } or { type: 'week', side, played }
 export function record(career, ev, now = new Date()) {
-  const c = { ...career, badges: [...career.badges], totals: { ...career.totals } };
+  const c = { ...career, badges: [...career.badges], totals: { ...career.totals }, arena: { ...freshCareer().arena, ...career.arena } };
+  if (c.arena.day !== dayKey(now)) Object.assign(c.arena, { day: dayKey(now), xp: 0, duels: 0 });
   const gains = [];
   const gain = (xp, why) => { if (xp) { c.xp += xp; gains.push({ xp, why }); } };
   const events = [];
@@ -109,11 +121,27 @@ export function record(career, ev, now = new Date()) {
   if (ev.type === 'hi') {
     gain(XP.sayHi, 'Said hi');
     events.push('hi');
-  } else if (ev.type === 'meet') {
-    c.totals.connects++;
-    events.push('connect');
-    gain(XP.connect, 'Connected');
-    const extra = { ally: ['ally'], bite: ['bite'], cure: ['cure'], immune: ['ally'], bitten: [], cured: [], horde: [] }[ev.kind] || [];
+  } else if (ev.type === 'round') {
+    events.push('round');
+    if (ev.score >= 2000) events.push('score');
+    if (ev.saved >= 8) events.push('save');
+    c.arena.rounds++;
+    c.arena.best = Math.max(c.arena.best, ev.score);
+    c.totals.saved = (c.totals.saved || 0) + ev.saved;
+    const xp = Math.min(ARENA_XP_A_DAY - c.arena.xp, Math.floor(ev.score / 200));
+    c.arena.xp += xp;
+    gain(xp, 'Arena');
+  } else if (ev.type === 'meet' || ev.type === 'duel') {
+    if (ev.type === 'meet') {
+      c.totals.connects++;
+      events.push('connect');
+      gain(XP.connect, 'Connected');
+    } else {
+      c.totals.duels = (c.totals.duels || 0) + 1;
+      if (ev.won === true) c.totals.duelWins = (c.totals.duelWins || 0) + 1;
+      if (++c.arena.duels <= DUELS_PAID_A_DAY) { gain(XP.duel, 'Duel'); if (ev.won === true) gain(XP.duelWin, 'Won'); }
+    }
+    const extra = { ally: ['ally'], bite: ['bite'], cure: ['cure'], immune: ['ally'], bitten: [], cured: [], horde: [] }[ev.kind] || []; // a plain won or lost duel has none
     events.push(...extra);
     if (ev.kind === 'bite') { c.totals.bites++; if (ev.myRole === 'sleeper') c.totals.sleeperBites++; gain(XP.bite, 'Bite'); }
     if (ev.kind === 'cure') { c.totals.cures++; gain(XP.cure, 'Cure'); }

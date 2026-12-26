@@ -10,12 +10,15 @@ Live: https://poc-s-dusky.vercel.app
 
 1. **Open Tap.** Type your first name, confirm you're 18 or older. That's it.
 2. **Turn on the radar.** People within about 100 m who have Tap open appear
-   as blips: closer in for "Right here", further out for "Nearby". In a
-   crowd you see the nearest 30, and a count of the rest. They see your
-   first name and initial. Nothing else, never your photo. If nobody is in
+   in a clearing around you: closer in for "Right here", further out for
+   "Nearby". Each is a **scout**, a small character drawn from their phone's
+   random ID, so it says nothing about them. In a crowd you see the nearest
+   30, and a count of the rest. They see your first name and scout. Nothing
+   else, never your photo. If nobody is in
    range, it says how many people have Tap open within 2 km (only a number)
    and offers a link to invite people nearby.
-3. **Connect.** Tap a blip (or the list) to send a connect request. They can
+3. **Connect.** Tap someone for their card, then Connect (or use the list). You
+   can also report them from there. They can
    accept or decline. Nobody can message you until you accept.
 4. **Chat.** Once accepted you're connected: they're in your People, and you
    can send text or voice messages (up to 30 seconds). A full-screen moment
@@ -45,10 +48,24 @@ hash of the week and the phone, so nobody picks and nobody can tell:
   with is cured and the Medic is safe from that bite. Then they are an ordinary
   human.
 
+**The Arena** is a game you play with your thumbs, alone or against each other.
+You hold a lamp for 45 seconds while zombies walk in: tap them before they reach
+you, let people through, tap flares to clear the ground.
+- **Practice** any time, so there is something to do when nobody is around.
+- **Duel** anyone you're connected with. You both play the same round, whenever
+  each of you likes. The winner's side counts in Outbreak: a zombie who wins
+  bites, someone immune who wins cures. So the weekly game goes on after you've
+  connected.
+
+A phone sends its taps, not its score, and the other phone replays them
+(`arena-sim.js` gives the same result everywhere). A made-up score is refused. A
+bot playing well, or someone who practised a round before sending it, is not.
+
 **Progression** is what makes you come back, and it survives the weekly reset:
 - XP and a **rank**: Rookie, Drifter, Scout, Ranger, Hunter, Legend.
-- A **daily dare** (one a day, always doable on your current side) and a
-  **streak** of days you finished it.
+- A **hat** for your scout with each rank. People you're connected with see it.
+- A **daily dare** (some can be done alone in the Arena) and a **streak** of days
+  you finished it.
 - **Badges**, with the locked ones showing only a hint.
 
 All of it is worked out on the phone, from the same rules on both sides.
@@ -167,7 +184,9 @@ backend/internal/relay   the switchboard: signed requests, radar, mail, reports
 backend/internal/store   memory and Postgres stores (presence, mail, reports)
 cmd/server               Vercel entry point
 geo                      geohash and distance
-web                      the app: app.js (screens), crypto.js, game.js, geo.js, icons, manifest
+web                      the app: app.js (screens), crypto.js, geo.js, game.js and career.js (Outbreak rules)
+                         arena-sim.js (the Arena's rules), arena.js (its screen), world.js (the radar scene),
+                         critter.js (scouts, drawn in code), fx.js (sounds, made in code), lilita.woff2 (OFL font)
 ```
 
 ## Tests
