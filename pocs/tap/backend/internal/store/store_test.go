@@ -51,11 +51,11 @@ func TestMailIsEmptiedOnDelivery(t *testing.T) {
 		x.PutMail(store.Mail{To: "c", From: "a", FromKey: "ka", Payload: "other", CreatedAt: t0})
 	})
 	tx(t, st, func(x store.Tx) {
-		got := x.TakeMail("b")
+		got := x.TakeMail("b", 1<<20)
 		if len(got) != 2 || got[0].Payload != "one" || got[1].Payload != "two" || got[0].From != "a" || got[0].FromKey != "ka" {
 			t.Fatalf("mail = %+v", got)
 		}
-		if again := x.TakeMail("b"); len(again) != 0 {
+		if again := x.TakeMail("b", 1<<20); len(again) != 0 {
 			t.Fatalf("delivered mail came back: %+v", again)
 		}
 		if n := x.SentSince("a", t0); n != 3 {
@@ -65,7 +65,7 @@ func TestMailIsEmptiedOnDelivery(t *testing.T) {
 		if n := x.SentSince("a", time.Time{}); n != 1 {
 			t.Fatalf("after forgetting old mail: %d", n)
 		}
-		if got := x.TakeMail("c"); len(got) != 0 {
+		if got := x.TakeMail("c", 1<<20); len(got) != 0 {
 			t.Fatalf("forgotten mail delivered: %+v", got)
 		}
 	})
@@ -80,11 +80,11 @@ func TestReports(t *testing.T) {
 		x.PutReport("c", "y", "", t0)
 	})
 	tx(t, st, func(x store.Tx) {
-		if n := x.Reporters("z", t0, 2); n != 2 {
+		if n := x.Reporters([]string{"z"}, t0, 2)["z"]; n != 2 {
 			t.Fatalf("reporters of z = %d", n)
 		}
 		x.Forget(t0, t0, t0.Add(time.Minute), t0)
-		if n := x.Reporters("z", time.Time{}, 2); n != 1 {
+		if n := x.Reporters([]string{"z"}, time.Time{}, 2)["z"]; n != 1 {
 			t.Fatalf("after 24 h only the refreshed report stays: %d", n)
 		}
 	})
@@ -123,7 +123,7 @@ func TestMailUnderConcurrencyIsDeliveredExactlyOnce(t *testing.T) {
 				var taken []string
 				err := st.Tx(func(x store.Tx) error {
 					taken = taken[:0] // a retried transaction starts over
-					for _, m := range x.TakeMail("b") {
+					for _, m := range x.TakeMail("b", 1<<20) {
 						taken = append(taken, m.Payload)
 					}
 					return nil
@@ -150,7 +150,7 @@ func TestMailUnderConcurrencyIsDeliveredExactlyOnce(t *testing.T) {
 	var last []string
 	_ = st.Tx(func(x store.Tx) error { // one last sweep
 		last = last[:0]
-		for _, m := range x.TakeMail("b") {
+		for _, m := range x.TakeMail("b", 1<<20) {
 			last = append(last, m.Payload)
 		}
 		return nil
@@ -173,17 +173,17 @@ func TestReportsFromOneNetworkCountOnlySoOften(t *testing.T) {
 		for _, r := range []string{"a", "b", "c", "d"} {
 			x.PutReport(r, "z", "wifi", t0)
 		}
-		if n := x.Reporters("z", t0, 2); n != 2 {
+		if n := x.Reporters([]string{"z"}, t0, 2)["z"]; n != 2 {
 			t.Fatalf("four from one network count as %d, want 2", n)
 		}
 		x.PutReport("e", "z", "lte", t0)
 		x.PutReport("f", "z", "", t0)
 		x.PutReport("g", "z", "", t0)
 		x.PutReport("h", "z", "", t0) // unknown networks are never lumped together
-		if n := x.Reporters("z", t0, 2); n != 6 {
+		if n := x.Reporters([]string{"z"}, t0, 2)["z"]; n != 6 {
 			t.Fatalf("got %d, want 6", n)
 		}
-		if n := x.Reporters("z", t0, 0); n != 8 {
+		if n := x.Reporters([]string{"z"}, t0, 0)["z"]; n != 8 {
 			t.Fatalf("no cap: got %d, want 8", n)
 		}
 	})
@@ -213,4 +213,44 @@ func TestTakeCountsWithinAWindow(t *testing.T) {
 	if n := take("busy", 1, t0); n != 41 {
 		t.Fatalf("40 at once then one more: %d", n)
 	}
+}
+
+func TestABigPileOfMailComesInParts(t *testing.T) {
+	st := storetest.New(t)
+	tx(t, st, func(x store.Tx) {
+		for i := 0; i < 5; i++ {
+			x.PutMail(store.Mail{To: "b", From: "a", FromKey: "ka", Payload: fmt.Sprintf("%d%0999d", i, 0), CreatedAt: t0})
+		}
+	})
+	var got []string
+	for _, want := range []int{2, 2, 1, 0} {
+		tx(t, st, func(x store.Tx) {
+			ms := x.TakeMail("b", 2500)
+			if len(ms) != want {
+				t.Fatalf("got %d, want %d", len(ms), want)
+			}
+			for _, m := range ms {
+				got = append(got, m.Payload[:1])
+			}
+		})
+	}
+	if s := fmt.Sprint(got); s != "[0 1 2 3 4]" {
+		t.Fatalf("order: %s", s)
+	}
+}
+
+func TestReportersOfSeveralPhonesAtOnce(t *testing.T) {
+	tx(t, storetest.New(t), func(x store.Tx) {
+		x.PutReport("a", "y", "wifi", t0)
+		x.PutReport("a", "z", "wifi", t0)
+		x.PutReport("b", "z", "wifi", t0)
+		x.PutReport("c", "z", "wifi", t0)
+		got := x.Reporters([]string{"x", "y", "z"}, t0, 2)
+		if len(got) != 2 || got["y"] != 1 || got["z"] != 2 {
+			t.Fatalf("got %v", got)
+		}
+		if none := x.Reporters(nil, t0, 2); len(none) != 0 {
+			t.Fatalf("nobody asked about: %v", none)
+		}
+	})
 }

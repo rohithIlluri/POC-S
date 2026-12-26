@@ -65,13 +65,15 @@ type Tx interface {
 	PutMail(Mail)
 	// TakeMail returns the undelivered mail for a device, oldest first, and
 	// empties it.
-	TakeMail(to string) []Mail
+	// It stops at maxBytes of payload, oldest first; the rest waits for the next call.
+	TakeMail(to string, maxBytes int) []Mail
 	SentSince(from string, since time.Time) int
 
 	PutReport(reporter, about, net string, at time.Time)
-	// Reporters counts who reported about, at most perNet from any one known
-	// network (0: no cap).
-	Reporters(about string, since time.Time, perNet int) int
+	// Reporters counts who reported each phone, at most perNet from any one
+	// known network (0: no cap). Phones nobody reported are left out. It takes
+	// them all at once because a radar asks about everyone near you.
+	Reporters(about []string, since time.Time, perNet int) map[string]int
 
 	// Forget deletes presence, mail and reports older than their limits, and
 	// counters whose window is over by now.

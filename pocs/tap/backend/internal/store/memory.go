@@ -92,10 +92,14 @@ func (t *memTx) PutMail(m Mail) {
 	t.mail = append(t.mail, m)
 }
 
-func (t *memTx) TakeMail(to string) []Mail {
+func (t *memTx) TakeMail(to string, maxBytes int) []Mail {
 	var out []Mail
+	size := 0
 	for i, m := range t.mail {
 		if m.To == to && m.Payload != "" {
+			if size += len(m.Payload); size > maxBytes {
+				break
+			}
 			out = append(out, m)
 			t.mail[i].Payload = ""
 		}
@@ -117,21 +121,22 @@ func (t *memTx) PutReport(reporter, about, net string, at time.Time) {
 	t.reports[[2]string{reporter, about}] = report{net: net, at: at}
 }
 
-func (t *memTx) Reporters(about string, since time.Time, perNet int) int {
-	n := 0
-	nets := map[string]int{}
+func (t *memTx) Reporters(about []string, since time.Time, perNet int) map[string]int {
+	out := map[string]int{}
+	nets := map[[2]string]int{}
 	for k, r := range t.reports {
-		if k[1] != about || r.at.Before(since) {
+		if r.at.Before(since) || !slices.Contains(about, k[1]) {
 			continue
 		}
 		if r.net != "" && perNet > 0 {
-			if nets[r.net]++; nets[r.net] > perNet {
+			n := [2]string{k[1], r.net}
+			if nets[n]++; nets[n] > perNet {
 				continue
 			}
 		}
-		n++
+		out[k[1]]++
 	}
-	return n
+	return out
 }
 
 func (t *memTx) Forget(presenceBefore, mailBefore, reportsBefore, now time.Time) {

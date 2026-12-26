@@ -18,9 +18,9 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-// Postgres is the pilot Store. Every transaction runs SERIALIZABLE and is
-// retried on serialization failures, so concurrent claims for one
-// handshake can never both create a tap.
+// Postgres is the Store that several instances share. Every transaction runs
+// SERIALIZABLE and is retried when two conflict, so two polls can never both
+// deliver the same message.
 type Postgres struct {
 	pool       *pgxpool.Pool
 	maxRetries int
@@ -266,7 +266,7 @@ func (t *pgTx) PutMail(m Mail) {
 		m.To, m.From, m.FromKey, m.Payload, m.CreatedAt)
 }
 
-func (t *pgTx) TakeMail(to string) []Mail {
+func (t *pgTx) TakeMail(to string, maxBytes int) []Mail {
 	var out []Mail
 	var ids []int64
 	t.many(func(rows pgx.Rows) error {
@@ -278,7 +278,10 @@ func (t *pgTx) TakeMail(to string) []Mail {
 		ids = append(ids, m.ID)
 		return nil
 	}, `SELECT id, from_device, from_key, payload, created_at FROM mail
-		WHERE to_device = $1 AND payload <> '' ORDER BY id FOR UPDATE`, to)
+		WHERE id IN (SELECT id FROM (
+			SELECT id, sum(octet_length(payload)) OVER (ORDER BY id) AS upto FROM mail WHERE to_device = $1 AND payload <> ''
+		) AS waiting WHERE upto <= $2)
+		AND payload <> '' ORDER BY id FOR UPDATE`, to, maxBytes)
 	if len(ids) > 0 {
 		t.exec(`UPDATE mail SET payload = '' WHERE id = ANY ($1)`, ids)
 	}
@@ -294,9 +297,18 @@ func (t *pgTx) PutReport(reporter, about, net string, at time.Time) {
 		ON CONFLICT (reporter, about) DO UPDATE SET at = $3, net = $4`, reporter, about, at, net)
 }
 
-func (t *pgTx) Reporters(about string, since time.Time, perNet int) int {
-	return t.count(`SELECT coalesce(sum(CASE WHEN net = '' OR $3 <= 0 THEN n ELSE least(n, $3) END), 0)::int
-		FROM (SELECT net, count(*) AS n FROM reports WHERE about = $1 AND at >= $2 GROUP BY net) AS by_net`, about, since, perNet)
+func (t *pgTx) Reporters(about []string, since time.Time, perNet int) map[string]int {
+	out := map[string]int{}
+	t.many(func(rows pgx.Rows) error {
+		var device string
+		var n int
+		err := rows.Scan(&device, &n)
+		out[device] = n
+		return err
+	}, `SELECT about, sum(CASE WHEN net = '' OR $3 <= 0 THEN n ELSE least(n, $3) END)::int
+		FROM (SELECT about, net, count(*) AS n FROM reports WHERE about = ANY ($1) AND at >= $2 GROUP BY about, net) AS by_net
+		GROUP BY about`, about, since, perNet)
+	return out
 }
 
 func (t *pgTx) Forget(presenceBefore, mailBefore, reportsBefore, now time.Time) {

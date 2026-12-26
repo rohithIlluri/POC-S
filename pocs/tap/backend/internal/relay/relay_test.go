@@ -369,7 +369,7 @@ type twice struct{}
 
 type oneLetter struct{ store.Tx }
 
-func (oneLetter) TakeMail(string) []store.Mail {
+func (oneLetter) TakeMail(string, int) []store.Mail {
 	return []store.Mail{{From: "a", FromKey: "k", Payload: "hello", CreatedAt: time.Unix(0, 0)}}
 }
 

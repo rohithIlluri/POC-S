@@ -90,13 +90,13 @@ func New(cfg Config, st store.Store) *Server {
 	return s
 }
 
-// The app loads nothing from anywhere else and talks only to this server, so
-// the browser is told to refuse anything more. That also keeps a stray script
-// from reaching the keys or the chats on the phone.
 // forgetEvery is how often an instance sweeps expired rows while it is busy.
 // Expired rows are already invisible to everyone; this is when they're erased.
 const forgetEvery = 15 * time.Second
 
+// The app loads nothing from anywhere else and talks only to this server, so
+// the browser is told to refuse anything more. That also keeps a stray script
+// from reaching the keys or the chats on the phone.
 const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
 	"connect-src 'self'; media-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
@@ -221,9 +221,15 @@ func (s *Server) nearby(tx store.Tx, me store.Presence, now time.Time) []person 
 	dLat := s.cfg.RadarM / metresPerDeg
 	dLon := s.cfg.RadarM / (metresPerDeg * math.Max(math.Cos(me.Lat*math.Pi/180), 0.01))
 	out := []person{}
-	for _, p := range tx.PresenceNear(me.Lat-dLat, me.Lat+dLat, me.Lon-dLon, me.Lon+dLon, now.Add(-s.cfg.Fresh)) {
+	present := tx.PresenceNear(me.Lat-dLat, me.Lat+dLat, me.Lon-dLon, me.Lon+dLon, now.Add(-s.cfg.Fresh))
+	devices := make([]string, len(present))
+	for i, p := range present {
+		devices[i] = p.Device
+	}
+	reports := s.reporters(tx, now, devices...) // one query for everyone, however big the crowd
+	for _, p := range present {
 		d := geo.GeohashDistanceM(me.Geohash, p.Geohash)
-		if p.Device == me.Device || d > s.cfg.RadarM || s.cfg.Blocked[p.Device] || s.hidden(tx, p.Device, now) {
+		if p.Device == me.Device || d > s.cfg.RadarM || s.cfg.Blocked[p.Device] || reports[p.Device] >= s.cfg.ReportsToHide {
 			continue
 		}
 		near := "nearby"
@@ -259,7 +265,11 @@ func (s *Server) around(geohash string) int {
 }
 
 func (s *Server) hidden(tx store.Tx, device string, now time.Time) bool {
-	return tx.Reporters(device, now.Add(-s.cfg.ReportWindow), s.cfg.Limits.NetReports) >= s.cfg.ReportsToHide
+	return s.reporters(tx, now, device)[device] >= s.cfg.ReportsToHide
+}
+
+func (s *Server) reporters(tx store.Tx, now time.Time, devices ...string) map[string]int {
+	return tx.Reporters(devices, now.Add(-s.cfg.ReportWindow), s.cfg.Limits.NetReports)
 }
 
 func (s *Server) handleRadarOff(w http.ResponseWriter, _ *http.Request, c caller) {
@@ -275,6 +285,10 @@ func (s *Server) handleRadarOff(w http.ResponseWriter, _ *http.Request, c caller
 // Room for a 30-second voice message (about 40 KB of audio, which grows by a
 // third each time it is base64-encoded: once by the phone, once when sealed).
 const maxPayload = 96 << 10
+
+// One poll delivers at most this much; the next, two seconds later, carries on.
+// Vercel refuses responses over 4.5 MB, and by then the mail would be emptied.
+const maxDelivery = 3 << 20
 
 func (s *Server) handleSend(w http.ResponseWriter, r *http.Request, c caller) {
 	var req struct {
@@ -326,7 +340,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, _ *http.Request, c caller) {
 	out := []delivered{}
 	err := s.st.Tx(func(tx store.Tx) error {
 		out = out[:0] // a retried transaction starts over; keep nothing from the failed try
-		for _, m := range tx.TakeMail(c.device) {
+		for _, m := range tx.TakeMail(c.device, maxDelivery) {
 			out = append(out, delivered{From: m.From, FromKey: m.FromKey, Payload: m.Payload, At: m.CreatedAt})
 		}
 		return nil
